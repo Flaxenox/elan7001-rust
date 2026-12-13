@@ -169,6 +169,11 @@ fn validate_spidev_mode0_config(cfg: &SpidevConfig) -> Result<(), TransportError
             ),
         });
     }
+    if cfg.lsb_first {
+        return Err(TransportError::SafetyCheckFailed {
+            detail: "unexpected LSB-first SPI bit order (expected MSB-first)".to_string(),
+        });
+    }
     if cfg.max_speed_hz == 0 {
         return Err(TransportError::SafetyCheckFailed {
             detail: "kernel reported max_speed_hz == 0".to_string(),
@@ -454,6 +459,82 @@ pub fn validate_stage1b_info_tx(tx: [u8; 2]) -> Result<(), TransportError> {
     Ok(())
 }
 
+/// Shared half-duplex `SPI_IOC_MESSAGE(2)` executor (`TX` slice with `cs_change = 0`,
+/// then `RX` 1 byte with `cs_change = 0`) after preflight `mode=0, 8bpw, MSB-first` checks.
+fn execute_half_duplex_rx1_probe(
+    dev_path: &Path,
+    tx: &[u8],
+    max_bufsiz: usize,
+) -> Result<(u8, usize, Duration, SpidevConfig), TransportError> {
+    if max_bufsiz < tx.len().max(1) {
+        return Err(TransportError::SafetyCheckFailed {
+            detail: format!(
+                "spidev.bufsiz ({max_bufsiz}) is smaller than required TX/RX segment length"
+            ),
+        });
+    }
+
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dev_path)
+        .map_err(|e| TransportError::from_io(dev_path, "opening spidev for read-only probe", e))?;
+    let fd = file.as_raw_fd();
+
+    let preflight_config = read_spidev_config_from_fd(fd, dev_path)?;
+    validate_spidev_mode0_config(&preflight_config)?;
+
+    let mut rx_byte: u8 = 0;
+    let mut xfers = [
+        SpiIocTransfer {
+            tx_buf: tx.as_ptr() as u64,
+            rx_buf: 0,
+            len: tx.len() as u32,
+            speed_hz: 0,
+            delay_usecs: 0,
+            bits_per_word: 0,
+            cs_change: 0,
+            tx_nbits: 0,
+            rx_nbits: 0,
+            word_delay_usecs: 0,
+            pad: 0,
+        },
+        SpiIocTransfer {
+            tx_buf: 0,
+            rx_buf: (&mut rx_byte as *mut u8) as u64,
+            len: 1,
+            speed_hz: 0,
+            delay_usecs: 0,
+            bits_per_word: 0,
+            cs_change: 0,
+            tx_nbits: 0,
+            rx_nbits: 0,
+            word_delay_usecs: 0,
+            pad: 0,
+        },
+    ];
+
+    let req = spi_ioc_message(xfers.len())?;
+    let started = Instant::now();
+    // SAFETY: `fd` is an open `O_RDWR` spidev descriptor, `req` matches
+    // `SPI_IOC_MESSAGE(2)`, and `tx` and `rx_byte` stay alive and exclusively
+    // borrowed for the entire synchronous ioctl call.
+    let bytes_transferred =
+        unsafe { ioctl_iow_slice(fd, dev_path, req, "SPI_IOC_MESSAGE(2)", &mut xfers)? };
+    let elapsed = started.elapsed();
+
+    let expected_total = tx.len() + 1;
+    if bytes_transferred != expected_total {
+        return Err(TransportError::TransferLengthMismatch {
+            path: dev_path.to_path_buf(),
+            expected: expected_total,
+            actual: bytes_transferred,
+        });
+    }
+
+    Ok((rx_byte, bytes_transferred, elapsed, preflight_config))
+}
+
 /// Trait abstracting gated Stage 1B single-command SPI device-info queries.
 pub trait SpiInfoProbe {
     fn read_info_byte(
@@ -480,75 +561,67 @@ impl SpiInfoProbe for LinuxSpiInfoProbe {
         max_bufsiz: usize,
     ) -> Result<InfoTransferResult, TransportError> {
         validate_stage1b_info_tx(tx)?;
-        if max_bufsiz < tx.len() {
-            return Err(TransportError::SafetyCheckFailed {
-                detail: format!(
-                    "spidev.bufsiz ({max_bufsiz}) is smaller than required TX/RX segment length"
-                ),
-            });
-        }
-
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(dev_path)
-            .map_err(|e| TransportError::from_io(dev_path, "opening spidev for info probe", e))?;
-        let fd = file.as_raw_fd();
-
-        let preflight_config = read_spidev_config_from_fd(fd, dev_path)?;
-        validate_spidev_mode0_config(&preflight_config)?;
-
-        let mut rx_byte: u8 = 0;
-        let mut xfers = [
-            SpiIocTransfer {
-                tx_buf: tx.as_ptr() as u64,
-                rx_buf: 0,
-                len: tx.len() as u32,
-                speed_hz: 0,
-                delay_usecs: 0,
-                bits_per_word: 0,
-                cs_change: 0,
-                tx_nbits: 0,
-                rx_nbits: 0,
-                word_delay_usecs: 0,
-                pad: 0,
-            },
-            SpiIocTransfer {
-                tx_buf: 0,
-                rx_buf: (&mut rx_byte as *mut u8) as u64,
-                len: 1,
-                speed_hz: 0,
-                delay_usecs: 0,
-                bits_per_word: 0,
-                cs_change: 0,
-                tx_nbits: 0,
-                rx_nbits: 0,
-                word_delay_usecs: 0,
-                pad: 0,
-            },
-        ];
-
-        let req = spi_ioc_message(xfers.len())?;
-        let started = Instant::now();
-        // SAFETY: `fd` is an open `O_RDWR` spidev descriptor, `req` matches
-        // `SPI_IOC_MESSAGE(2)`, and `tx` and `rx_byte` stay alive and exclusively
-        // borrowed for the entire synchronous ioctl call.
-        let bytes_transferred =
-            unsafe { ioctl_iow_slice(fd, dev_path, req, "SPI_IOC_MESSAGE(2)", &mut xfers)? };
-        let elapsed = started.elapsed();
-
-        let expected_total = tx.len() + 1;
-        if bytes_transferred != expected_total {
-            return Err(TransportError::TransferLengthMismatch {
-                path: dev_path.to_path_buf(),
-                expected: expected_total,
-                actual: bytes_transferred,
-            });
-        }
+        let (raw_value, bytes_transferred, elapsed, preflight_config) =
+            execute_half_duplex_rx1_probe(dev_path, &tx, max_bufsiz)?;
 
         Ok(InfoTransferResult {
             opcode: tx[0],
-            raw_value: rx_byte,
+            raw_value,
+            bytes_transferred,
+            elapsed,
+            preflight_config,
+        })
+    }
+}
+
+/// Result of a single strictly read-only register transfer (`reg | 0x40` -> 1 RX byte).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegisterTransferResult {
+    pub reg: u8,
+    pub tx_cmd: u8,
+    pub raw_value: u8,
+    pub bytes_transferred: usize,
+    pub elapsed: Duration,
+    pub preflight_config: SpidevConfig,
+}
+
+/// Strictly read-only register-read trait exposing NO write/reset/calib/capture methods.
+pub trait SpiRegisterReadProbe {
+    fn read_register_byte(
+        &self,
+        dev_path: &Path,
+        reg: u8,
+        max_bufsiz: usize,
+    ) -> Result<RegisterTransferResult, TransportError>;
+}
+
+/// Linux `spidev` implementation of strictly read-only single-register queries
+/// (`SPI_IOC_MESSAGE(2)`: TX `[reg | 0x40]` 1 byte with `cs_change = 0`,
+/// RX 1 byte with `cs_change = 0`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LinuxSpiRegisterProbe;
+
+impl SpiRegisterReadProbe for LinuxSpiRegisterProbe {
+    fn read_register_byte(
+        &self,
+        dev_path: &Path,
+        reg: u8,
+        max_bufsiz: usize,
+    ) -> Result<RegisterTransferResult, TransportError> {
+        if reg > 0x3F {
+            return Err(TransportError::SafetyCheckFailed {
+                detail: format!("register address 0x{reg:02X} exceeds 0x00..=0x3F"),
+            });
+        }
+        let tx_cmd = reg | 0x40;
+        validate_readonly_reg_tx(tx_cmd)?;
+        let (raw_value, bytes_transferred, elapsed, preflight_config) =
+            execute_half_duplex_rx1_probe(dev_path, &[tx_cmd], max_bufsiz)?;
+
+        Ok(RegisterTransferResult {
+            reg,
+            tx_cmd,
+            raw_value,
             bytes_transferred,
             elapsed,
             preflight_config,

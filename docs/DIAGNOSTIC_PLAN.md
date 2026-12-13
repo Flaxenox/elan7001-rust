@@ -59,8 +59,10 @@ Stage 1A hardware-confirmed `SPI mode 0`, `8 bits/word`, `MSB-first`, `12,000,00
 - **`0x0A` Raw IC Version (`probe-version`):** Returned **`0x21`** (`0b0010_0001`); `+1` message, `+2` transfers (`+3` bytes: `+2` TX, `+1` RX), `0` errors, `0` timeouts. Source-derived interpretation: `(0x21 & 0x70) >> 4 = 2` (`eFSA80SC`, `sensor_id = 0x0E`, `is_otp_model = false`, HV 2-page calibration).
 
 ### Read-Only Register Probing & Gated Capture Readiness (Next Hardware Steps)
-- **Read-only (`probe-reg <hex>` / `dump-regs`):** Uses `reg | 0x40` (`0x00..=0x3F`, 1 TX + 1 RX, no writes) — safe to execute next before any state changes.
-- **State-changing operations (`capture-raw`, `enroll`, `verify`):** Require explicit `--confirm-hardware-write` (and `--allow-hid-reset` when resetting `/dev/hidraw5`) plus `spidev.bufsiz >= 16640` (`options spidev bufsiz=32768`), keeping all read-only `diagnose`/`probe-*` commands isolated from writes.
+- **Read-only (`probe-reg 0x17` / `dump-regs`):** Uses dedicated `SpiRegisterReadProbe` (`LinuxSpiRegisterProbe` — no write/reset/calib/capture methods) executing `SPI_IOC_MESSAGE(2)` (`TX [reg | 0x40]` 1B, `RX` 1B, `cs_change = 0`) with preflight `mode=0, 8bpw, MSB-first` checks and per-transfer latency warnings.
+- **Default Safe Scope (`[0x07, 0x17, 0x27, 0x28, 0x3D]`):** Default `dump-regs` only reads the `5` addresses explicitly read by `elanspi_read_register` in upstream `libfprint` `elanspi.c`; the remaining `59` undocumented/write-only addresses are excluded unless explicitly overridden (`--include-unverified-0x00-0x3f` / `--allow-unverified`).
+- **Mid-dump Abort Preservation:** If any read fails partway through, `stats_after`, partial register values, warnings, and sysfs delta verification are still captured and printed.
+- **State-changing operations (`capture-raw`, `enroll`, `verify`):** Require explicit `--confirm-hardware-write` (and `--allow-hid-reset` when resetting `/dev/hidraw5`) plus `spidev.bufsiz >= 16640` (`options spidev bufsiz=32768`), keeping all read-only `diagnose`/`probe-*`/`dump-regs` commands isolated from writes.
 - **Safety Guarantees:**
   - `tx[0]` is allowlist-checked (`0x03 | 0x08 | 0x09 | 0x0A` with `tx[1] == 0xFF`); any other opcode fails with `SafetyCheckFailed`.
   - Uses a single `SPI_IOC_MESSAGE(2)` ioctl per command (`xfer[0]` TX `[cmd, 0xFF]` with `cs_change = 0`, `xfer[1]` RX `1` byte with `cs_change = 0`).

@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Hardened (Stage 1B `dump-regs` Safety Audit)
+- Separated `dump-regs` / `probe-reg` onto dedicated read-only `SpiRegisterReadProbe` / `LinuxSpiRegisterProbe` (`SPI_IOC_MESSAGE(2)`, TX `[reg | 0x40]` 1 byte -> RX 1 byte, no write/reset/calib/capture methods exposed).
+- Restricted default `dump-regs` scope to upstream `libfprint` (`elanspi.c`) read-verified registers `UPSTREAM_READ_VERIFIED_REGISTERS` (`[0x07, 0x17, 0x27, 0x28, 0x3D]`), explicitly excluding the remaining 59 unread registers unless `--include-unverified-0x00-0x3f` / `--allow-unverified` is explicitly requested.
+- Enforced `!cfg.lsb_first` (MSB-first bit order) in `validate_spidev_mode0_config`, rejected missing sysfs `spidev.bufsiz` instead of defaulting silently, added per-register `50 ms` latency warnings, and preserved partial values + `stats_after` sysfs delta across mid-dump errors in `run_stage1b_register_reads`.
+
 ### Added
 - Complete `eFSA80SC` (`0x0E`, `80×80`, `ic_version=2`) software driver pipeline across all 5 crates (`42` unit & offline integration tests passing):
   - **Live Hardware Identification Verified:** Recorded hardware-confirmed `0x0A` probe response `0x21` (`ic_version=2`, matching `eFSA80SC`, `sensor_id=0x0E`, `is_otp_model=false`) alongside `0x03=0x41`, `0x08=0x4F`, `0x09=0x4F` in [docs/PROTOCOL.md](docs/PROTOCOL.md).

@@ -59,7 +59,7 @@
 1. **`80 × 80` Raw Frame Layout (`0xFF` Stripping vs Fixed Line Stride):** Source confirms `80 * (80*2 + 48) = 16,640` bytes with `0xFF`-stripping yielding `6,400` `u16` pixels (`eFSA80SC`), backed by `0x08=0x4F`, `0x09=0x4F`, `0x0A=0x21` (`ic_version=2`). Not yet confirmed by a live full-frame capture (`0x10`) because `spidev.bufsiz=4096` and capture commands are not yet authorized.
 2. **HID Reset Necessity & Touchpad `04F3:3128` Side Effects:** `HIDIOCSFEATURE(5)` `[0x0E, 0, 0, 0, 0]` on `/dev/hidraw5` is descriptor-verified, but not yet executed live on X415EA.
 3. **Physical Sensor Mounting Rotation:** `elanspi.h` maps `04F3:3128` to `ELANSPI_90LEFT_ROTATE`; must be visually verified once real `PGM` captures are inspected.
-4. **Live Register Baseline (`0x00..=0x3F`):** `reg | 0x40` reads have not yet been executed on X415EA, nor is the initial active register page (`0` vs `1`) verified.
+4. **Live Register Baseline & Undocumented Register Side Effects:** No public `eFSA80SC` register datasheet exists. Upstream `libfprint` `elanspi.c` explicitly reads only `0x17` during `eFSA80SC` init (`0x07`, `0x27`, `0x28`, `0x3D` in OTP paths), and Page 0 `HV_PAGE0_TABLE` omits `0x3B..=0x3F`. Default `dump-regs` therefore excludes the remaining `59` addresses unless explicitly overridden, and the active boot register page (`0` vs `1`) remains unverified.
 5. **`0x03` Status Bit 6 (`0x40`) Meaning:** Live `0x03` returned `0x41` (`0x40 | 0x01`); exact meaning of bit `0x40` pre-reset and whether `0x31` clears it to `0x01` remain unverified on X415EA.
 
 ---

@@ -13,9 +13,10 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use commands::{
-    extended_usage_text, parse_extended_args, run_capture_raw, run_delete_template, run_enroll_hw,
-    run_list_templates, run_offline_enroll_pgm, run_offline_inspect_pgm, run_offline_verify_pgm,
-    run_readonly_reg_command, run_verify_hw, CaptureRawOptions, ExtendedCommand,
+    default_dump_registers, extended_usage_text, parse_extended_args, run_capture_raw,
+    run_delete_template, run_enroll_hw, run_list_templates, run_offline_enroll_pgm,
+    run_offline_inspect_pgm, run_offline_verify_pgm, run_probe_reg_gated, run_readonly_reg_command,
+    run_verify_hw, CaptureRawOptions, ExtendedCommand,
 };
 use elan7001_protocol::{
     decode_source_dimension_plus_one, decode_source_ic_version_nibble, Stage1bReadCommand,
@@ -62,9 +63,14 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        Ok(ExtendedCommand::ProbeReg { reg }) => run_readonly_reg_command(&[reg]),
-        Ok(ExtendedCommand::DumpRegs) => {
-            let regs: Vec<u8> = (0x00u8..=0x3Fu8).collect();
+        Ok(ExtendedCommand::ProbeReg {
+            reg,
+            allow_unverified,
+        }) => run_probe_reg_gated(reg, allow_unverified),
+        Ok(ExtendedCommand::DumpRegs {
+            include_unverified_all,
+        }) => {
+            let regs = default_dump_registers(include_unverified_all);
             run_readonly_reg_command(&regs)
         }
         Ok(ExtendedCommand::CaptureRaw {

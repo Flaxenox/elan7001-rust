@@ -25,13 +25,14 @@ pub use hidraw::{
     LinuxHidrawProbe,
 };
 pub use probe::{
-    run_stage1b_info_probe, run_stage1b_register_reads, InfoDeltaVerification, Stage1bInfoReport,
-    Stage1bRegisterDumpReport,
+    run_stage1b_info_probe, run_stage1b_register_reads, InfoDeltaVerification, RegisterReadAbort,
+    Stage1bInfoReport, Stage1bRegisterDumpReport,
 };
 pub use spidev::{
     spi_ioc_message, validate_readonly_reg_tx, validate_stage1b_info_tx, InfoTransferResult,
-    LinuxSpiInfoProbe, LinuxSpiTransport, LinuxSpidevProbe, SpiInfoProbe, SpiIocTransfer,
-    SpiTransferOptions, SpiTransport, SpidevConfig, SpidevConfigProbe,
+    LinuxSpiInfoProbe, LinuxSpiRegisterProbe, LinuxSpiTransport, LinuxSpidevProbe,
+    RegisterTransferResult, SpiInfoProbe, SpiIocTransfer, SpiRegisterReadProbe, SpiTransferOptions,
+    SpiTransport, SpidevConfig, SpidevConfigProbe,
 };
 pub use sysfs::{
     AcpiDeviceMetadata, HidSysfsMetadata, SpiStatisticsDelta, SpiStatisticsSnapshot,

@@ -25,8 +25,8 @@
 - [x] Run user-authorized `probe-width` (`0x09`): observed raw `0x4F` (`79`, source-derived `raw + 1 = 80`), `+1` message, `+2` transfers, `+3` bytes, `0` errors, `0` timeouts (source-derived `80 × 80` geometry).
 - [x] Run user-authorized `probe-version` (`0x0A`): observed raw `0x21` (`(0x21 & 0x70) >> 4 = 2` → `eFSA80SC`, `sensor_id = 0x0E`, `is_otp_model = false`).
 - [ ] Inspect ACPI DSDT `_CRS` for `\_SB_.PC00.SPI0.FPRT` (read-only) to check for any GPIO resources.
-- [x] **Phase 3 Software Ready (Awaiting Live Execution):** Implemented read-only `probe-reg` & `dump-regs` (`reg | 0x40`, NO writes, NO resets, NO page select).
-- [ ] Run user-authorized `sudo cargo run --release -p elan7001-cli -- dump-regs` to record initial active-page `0x00..=0x3F` register baseline.
+- [x] **Phase 3 Software Ready (Awaiting Live Execution):** Implemented read-only `probe-reg` & `dump-regs` (`SpiRegisterReadProbe`, default restricted to upstream `elanspi.c` read-verified registers `[0x07, 0x17, 0x27, 0x28, 0x3D]`; 59 unread registers excluded; NO writes, NO resets, NO page select).
+- [ ] Run user-authorized `sudo cargo run --release -p elan7001-cli -- dump-regs` to record initial upstream-verified register baseline (`[0x07, 0x17, 0x27, 0x28, 0x3D]`).
 - [x] Update `docs/PROTOCOL.md`, `KNOWN_ISSUES.md`, `CHANGELOG.md`, `README.md`, and `docs/DESKTOP_INTEGRATION.md` with `0x0A` (`0x21`) findings and full `eFSA80SC` protocol documentation.
 
 ## Phase 2: Controlled Reset, Calibration & Live Capture Verification

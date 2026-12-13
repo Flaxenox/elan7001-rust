@@ -124,9 +124,22 @@ Every info probe uses `SPI_IOC_MESSAGE(2)` (`xfer[0]` TX `[cmd, 0xFF]`, `xfer[1]
 
 ---
 
-## 7. Strictly Unverified Details on Target Hardware (Pending Live Tests)
+## 7. Register-Read Audit (`0x00..=0x3F`, `reg | 0x40`)
 
-1. Live read-only register dump (`reg | 0x40` for `0x00..=0x3F`) and which register page (`0` or `1`) is active on boot.
+- **Source-Confirmed Registers Read by Upstream `libfprint` (`elanspi.c`):**
+  - `0x17` (`elanspi.c:973`, `ELANSPI_INIT_READ_REG17`): Read unconditionally during initialization of all variants, including `eFSA80SC`.
+  - `0x07` (`elanspi.c:1081`), `0x27` (`elanspi.c:1050`), `0x28` (`elanspi.c:1036`), `0x3D` (`elanspi.c:1014`): Explicitly read by `elanspi_read_register` in upstream OTP initialization paths (`0x07` is also `GDAC_L` on Page 0).
+  - **Framing Verified (`elanspi.c:311-319`):** `SPI_IOC_MESSAGE(2)` with `xfer[0]` TX `[reg | 0x40]` (`1` byte, `cs_change = 0`) and `xfer[1]` RX `1` byte (`cs_change = 0`), matching the `503` `0-1` byte historical transfers in `/sys/bus/spi/devices/spi-ELAN7001:00/statistics/`.
+- **Community Observation (`mincrmatt12/proto/main.cpp:698`):**
+  - Executed `for (int i = 0; i < 0x40; ++i) ReadRegister(spi_fd, i)` *after* `DoHidReset()` on tested ASUS laptops without reported failure.
+- **Unverified / Excluded from Default Dump (`59` addresses):**
+  - `0x00..=0x06`, `0x08..=0x16`, `0x18..=0x26`, `0x29..=0x3C`, `0x3E..=0x3F` are **never** read in upstream `libfprint` `elanspi.c`, and no public ELAN silicon datasheet confirms they are free of read-to-clear or stateful side effects (`0x3B..=0x3F` are also absent from `HV_PAGE0_TABLE`). Therefore, default `elan7001-cli dump-regs` restricts reads strictly to `[0x07, 0x17, 0x27, 0x28, 0x3D]` and excludes the remaining `59` addresses.
+
+---
+
+## 8. Strictly Unverified Details on Target Hardware (Pending Live Tests)
+
+1. Live read-only values for upstream-read registers (`[0x07, 0x17, 0x27, 0x28, 0x3D]`) and which register page (`0` or `1`) is active on boot.
 2. Live behavior of `0x31` SW reset (whether `0x41` transitions to `0x01`) and whether `HIDIOCSFEATURE(5)` `[0x0E, 0, 0, 0, 0]` is required before `0x31` on X415EA or affects `ASUE1301:00` touchpad responsiveness.
 3. Exact live GDAC convergence curve and raw `16,640`-byte frame layout (`0xFF` padding positions vs. fixed `48 + 160` stride) on X415EA after `spidev.bufsiz` is raised to `>= 32768`.
 4. Exact physical mounting orientation (`Rotate90Left` vs `NoRotate`/`Rotate180`/`Rotate90Right`) and column-bias noise characteristics of X415EA silicon.

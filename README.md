@@ -60,7 +60,7 @@ sudo cargo run --release -p elan7001-cli -- probe-status
 sudo cargo run --release -p elan7001-cli -- probe-height
 sudo cargo run --release -p elan7001-cli -- probe-width
 sudo cargo run --release -p elan7001-cli -- probe-version
-sudo cargo run --release -p elan7001-cli -- dump-regs          # Next read-only step (reg | 0x40)
+sudo cargo run --release -p elan7001-cli -- dump-regs          # Next read-only step (upstream-read regs [0x07, 0x17, 0x27, 0x28, 0x3D] only)
 ```
 
 ### Offline PGM / Matcher Workflow (No Hardware Required)

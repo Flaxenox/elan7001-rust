@@ -13,11 +13,13 @@ use elan7001_matcher::{
     assess_quality, extract_sample, verify_probe, EnrollmentTemplate, MatchOutcome, MatcherConfig,
     QualityConfig, TemplateStore,
 };
-use elan7001_protocol::efsa80sc::EFSA80SC_RAW_FRAME_BYTES;
+use elan7001_protocol::efsa80sc::{
+    is_upstream_read_verified, EFSA80SC_RAW_FRAME_BYTES, UPSTREAM_READ_VERIFIED_REGISTERS,
+};
 use elan7001_protocol::Stage1bReadCommand;
 use elan7001_transport::{
-    run_stage1b_register_reads, LinuxHidResetClient, LinuxSpiTransport, SpiTransferOptions,
-    Stage1aTargets, Stage1bRegisterDumpReport, SysfsRoot,
+    run_stage1b_register_reads, LinuxHidResetClient, LinuxSpiRegisterProbe, LinuxSpiTransport,
+    SpiTransferOptions, Stage1aTargets, Stage1bRegisterDumpReport, SysfsRoot,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -26,8 +28,11 @@ pub enum ExtendedCommand {
     Probe(Stage1bReadCommand),
     ProbeReg {
         reg: u8,
+        allow_unverified: bool,
     },
-    DumpRegs,
+    DumpRegs {
+        include_unverified_all: bool,
+    },
     CaptureRaw {
         out_pgm: PathBuf,
         raw_out: Option<PathBuf>,
@@ -92,8 +97,8 @@ pub fn extended_usage_text() -> &'static str {
        elan7001-cli probe-height\n    \
        elan7001-cli probe-width\n    \
        elan7001-cli probe-version\n    \
-       elan7001-cli probe-reg <0x00..0x3F>\n    \
-       elan7001-cli dump-regs\n\n\
+       elan7001-cli probe-reg <0x00..0x3F> [--allow-unverified]\n    \
+       elan7001-cli dump-regs [--include-unverified-0x00-0x3f]\n\n\
      STATE-CHANGING HARDWARE OPERATIONS (require --confirm-hardware-write):\n    \
        elan7001-cli capture-raw --out <img.pgm> [--raw-out <frame.bin>] [--single-frame] --confirm-hardware-write [--allow-hid-reset] [--allow-split-cs] [--timeout-ms 5000] [--no-smooth]\n    \
        elan7001-cli enroll --user <user> --finger <finger> [--samples 5] [--store <dir>] --confirm-hardware-write [--allow-hid-reset] [--allow-split-cs]\n    \
@@ -126,7 +131,18 @@ pub fn parse_extended_args(args: &[String]) -> Result<ExtendedCommand, String> {
         "probe-version" if rest.is_empty() => {
             Ok(ExtendedCommand::Probe(Stage1bReadCommand::ReadRawVersion))
         }
-        "dump-regs" if rest.is_empty() => Ok(ExtendedCommand::DumpRegs),
+        "dump-regs" => match rest {
+            [] => Ok(ExtendedCommand::DumpRegs {
+                include_unverified_all: false,
+            }),
+            [flag] if flag == "--include-unverified-0x00-0x3f" => Ok(ExtendedCommand::DumpRegs {
+                include_unverified_all: true,
+            }),
+            _ => Err(
+                "dump-regs accepts no positional args (optional --include-unverified-0x00-0x3f)"
+                    .to_string(),
+            ),
+        },
         "probe-reg" => parse_probe_reg(rest),
         "capture-raw" => parse_capture_raw(rest),
         "enroll" => parse_enroll_hw(rest),
@@ -163,8 +179,13 @@ fn parse_probe_reg(args: &[String]) -> Result<ExtendedCommand, String> {
     match args {
         [addr] => Ok(ExtendedCommand::ProbeReg {
             reg: parse_reg_addr(addr)?,
+            allow_unverified: false,
         }),
-        _ => Err("probe-reg requires <0x00..0x3F>".to_string()),
+        [addr, flag] if flag == "--allow-unverified" => Ok(ExtendedCommand::ProbeReg {
+            reg: parse_reg_addr(addr)?,
+            allow_unverified: true,
+        }),
+        _ => Err("probe-reg requires <0x00..0x3F> [--allow-unverified]".to_string()),
     }
 }
 
@@ -405,16 +426,46 @@ pub fn format_register_dump_report(report: &Stage1bRegisterDumpReport) -> String
             .map_or_else(|| "<none>".to_string(), |v| v.to_string())
     ));
     out.push_str(
-        "Safety: strictly reg | 0x40 reads on active page; no 0x07 page select, reset, calib, or write.\n\n",
+        "Safety: strictly reg | 0x40 reads (SPI_IOC_MESSAGE(2), TX 1B -> RX 1B) on active page; \
+         no 0x07 page select, reset, calib, capture, register write, or HID access.\n",
     );
+    if report.values.len() <= UPSTREAM_READ_VERIFIED_REGISTERS.len() && report.aborted.is_none() {
+        out.push_str(
+            "Scope: upstream libfprint read-verified set only ([0x07, 0x17, 0x27, 0x28, 0x3D]); \
+             59 unread/undocumented registers excluded (0x00..=0x06, 0x08..=0x16, 0x18..=0x26, 0x29..=0x3C, 0x3E..=0x3F).\n",
+        );
+    }
+    out.push('\n');
+
     for &(reg, val) in &report.values {
+        let provenance = match reg {
+            0x17 => "upstream elanspi.c eFSA80SC init read",
+            0x07 | 0x27 | 0x28 | 0x3D => "upstream elanspi.c OTP init read",
+            _ => "UNVERIFIED-IN-UPSTREAM (experimental)",
+        };
         out.push_str(&format!(
-            "  reg 0x{reg:02X} (cmd 0x{:02X}) = 0x{val:02X} (0b{val:08b}, dec {val})\n",
+            "  reg 0x{reg:02X} (cmd 0x{:02X}) = 0x{val:02X} (0b{val:08b}, dec {val}) [{provenance}]\n",
             reg | 0x40
         ));
     }
+
+    if let Some(abort) = &report.aborted {
+        out.push_str(&format!(
+            "\nABORTED at reg 0x{:02X} (attempt {}/{}): {}\n",
+            abort.reg,
+            abort.attempted_index + 1,
+            report.requested_count,
+            abort.error
+        ));
+    }
+    for warn in &report.warnings {
+        out.push_str(&format!("WARNING: {warn}\n"));
+    }
+
     out.push_str(&format!(
-        "\nSPI statistics delta: messages=+{}, transfers=+{}, bytes=+{} (tx=+{}/rx=+{}), errors=+{}, timedout=+{}, exact_match={}\n",
+        "\nSPI statistics delta ({}/{} completed): messages=+{}, transfers=+{}, bytes=+{} (tx=+{}/rx=+{}), errors=+{}, timedout=+{}, exact_match={}\n",
+        report.values.len(),
+        report.requested_count,
         report.stats_delta.messages,
         report.stats_delta.transfers,
         report.stats_delta.bytes,
@@ -424,39 +475,36 @@ pub fn format_register_dump_report(report: &Stage1bRegisterDumpReport) -> String
         report.stats_delta.timedout,
         report.delta_verification.exact_match,
     ));
+    if !report.delta_verification.mismatches.is_empty() {
+        out.push_str(&format!(
+            "Delta mismatches: {}\n",
+            report.delta_verification.mismatches.join("; ")
+        ));
+    }
     out
 }
 
+pub fn validate_reg_probe_safety(reg: u8, allow_unverified: bool) -> Result<(), String> {
+    if !allow_unverified && !is_upstream_read_verified(reg) {
+        return Err(format!(
+            "REFUSED: reg 0x{reg:02X} is never read by upstream libfprint (elanspi.c only reads 0x07, 0x17, 0x27, 0x28, 0x3D) and lacks datasheet proof against side effects.\n\
+             Pass `--allow-unverified` explicitly if you want to probe this single address."
+        ));
+    }
+    Ok(())
+}
+
 pub fn run_readonly_reg_command(regs: &[u8]) -> ExitCode {
-    let sysfs = SysfsRoot::default();
-    let targets = Stage1aTargets::default();
-    let spi_sysfs = match sysfs.read_spi_metadata(
-        &targets.spidev_sysfs_name,
-        &targets.expected_spi_device,
-        &targets.expected_acpi_hid,
+    match run_stage1b_register_reads(
+        &SysfsRoot::default(),
+        &Stage1aTargets::default(),
+        &LinuxSpiRegisterProbe,
+        regs,
+        Duration::from_millis(50),
     ) {
-        Ok(m) => m,
-        Err(err) => {
-            eprintln!("error: preflight sysfs check failed: {err}");
-            return ExitCode::from(1);
-        }
-    };
-    let bufsiz = spi_sysfs.spidev_bufsiz.unwrap_or(4096);
-    let mut transport = match LinuxSpiTransport::open(
-        &targets.spidev_path,
-        bufsiz,
-        SpiTransferOptions::default(),
-    ) {
-        Ok(t) => t,
-        Err(err) => {
-            eprintln!("error: cannot open spidev transport: {err}");
-            return ExitCode::from(1);
-        }
-    };
-    match run_stage1b_register_reads(&sysfs, &targets, &mut transport, regs) {
         Ok(report) => {
             print!("{}", format_register_dump_report(&report));
-            if report.delta_verification.exact_match {
+            if report.aborted.is_none() && report.delta_verification.exact_match {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(1)
@@ -466,6 +514,22 @@ pub fn run_readonly_reg_command(regs: &[u8]) -> ExitCode {
             eprintln!("error: read-only register probe failed: {err}");
             ExitCode::from(1)
         }
+    }
+}
+
+pub fn run_probe_reg_gated(reg: u8, allow_unverified: bool) -> ExitCode {
+    if let Err(msg) = validate_reg_probe_safety(reg, allow_unverified) {
+        eprintln!("{msg}");
+        return ExitCode::from(2);
+    }
+    run_readonly_reg_command(&[reg])
+}
+
+pub fn default_dump_registers(include_unverified_all: bool) -> Vec<u8> {
+    if include_unverified_all {
+        (0x00u8..=0x3Fu8).collect()
+    } else {
+        UPSTREAM_READ_VERIFIED_REGISTERS.to_vec()
     }
 }
 
@@ -501,7 +565,9 @@ fn open_calibrated_session(
             &targets.expected_acpi_hid,
         )
         .map_err(|e| format!("sysfs preflight failed: {e}"))?;
-    let bufsiz = spi_sysfs.spidev_bufsiz.unwrap_or(4096);
+    let bufsiz = spi_sysfs
+        .spidev_bufsiz
+        .ok_or_else(|| "spidev.bufsiz is unavailable in sysfs".to_string())?;
 
     let mut spi = LinuxSpiTransport::open(
         &targets.spidev_path,
@@ -1028,12 +1094,25 @@ mod tests {
     fn parses_new_readonly_and_gated_write_commands() {
         assert_eq!(
             parse_extended_args(&["probe-reg".into(), "0x17".into()]),
-            Ok(ExtendedCommand::ProbeReg { reg: 0x17 })
+            Ok(ExtendedCommand::ProbeReg {
+                reg: 0x17,
+                allow_unverified: false
+            })
         );
         assert_eq!(
             parse_extended_args(&["dump-regs".into()]),
-            Ok(ExtendedCommand::DumpRegs)
+            Ok(ExtendedCommand::DumpRegs {
+                include_unverified_all: false
+            })
         );
+        assert_eq!(
+            default_dump_registers(false),
+            vec![0x07, 0x17, 0x27, 0x28, 0x3D]
+        );
+        assert_eq!(default_dump_registers(true).len(), 64);
+        assert!(validate_reg_probe_safety(0x17, false).is_ok());
+        assert!(validate_reg_probe_safety(0x3F, false).is_err());
+        assert!(validate_reg_probe_safety(0x3F, true).is_ok());
         assert!(parse_extended_args(&["probe-reg".into(), "0x40".into()]).is_err());
 
         let cap = parse_extended_args(&[

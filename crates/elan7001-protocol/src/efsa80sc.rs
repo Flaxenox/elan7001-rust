@@ -208,6 +208,25 @@ impl ReadRegisterCommand {
     }
 }
 
+/// Register addresses explicitly read via `elanspi_read_register` in upstream
+/// `libfprint` (`elanspi.c:973`) during non-OTP `eFSA80SC` initialization: `0x17`.
+pub const UPSTREAM_EFSA80SC_READ_REGISTERS: &[u8] = &[0x17];
+
+/// All register addresses explicitly read via `elanspi_read_register` across any
+/// upstream `libfprint` `elanspi.c` path (`0x07` DAC2, `0x17` version/variant,
+/// `0x27`/`0x28` OTP status, `0x3D` VREF trim).
+///
+/// The remaining 59 addresses in `0x00..=0x3F` are NEVER read in upstream `elanspi.c`
+/// (only written in Page 0/Page 1 tables or swept post-reset in `mincrmatt12/proto`)
+/// and are excluded from the default read-only register dump due to lack of an
+/// official ELAN register datasheet establishing side-effect freedom.
+pub const UPSTREAM_READ_VERIFIED_REGISTERS: &[u8] = &[0x07, 0x17, 0x27, 0x28, 0x3D];
+
+/// Returns `true` iff `reg` appears in upstream `libfprint`'s `elanspi_read_register` calls.
+pub const fn is_upstream_read_verified(reg: u8) -> bool {
+    matches!(reg, 0x07 | 0x17 | 0x27 | 0x28 | 0x3D)
+}
+
 /// State-mutating / acquisition SPI commands for `eFSA80SC`.
 ///
 /// Separated from `Stage1bReadCommand` and `ReadRegisterCommand` so read-only

@@ -5,7 +5,7 @@ use crate::diagnose::Stage1aTargets;
 use crate::error::TransportError;
 use crate::spidev::{
     validate_readonly_reg_tx, validate_stage1b_info_tx, InfoTransferResult, SpiInfoProbe,
-    SpiTransport,
+    SpiRegisterReadProbe,
 };
 use crate::sysfs::{SpiStatisticsDelta, SpiStatisticsSnapshot, SpiSysfsMetadata, SysfsRoot};
 
@@ -162,12 +162,23 @@ pub fn run_stage1b_info_probe<P: SpiInfoProbe>(
     })
 }
 
+/// Details of an error that aborted a multi-register read probe partway through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisterReadAbort {
+    pub reg: u8,
+    pub attempted_index: usize,
+    pub error: String,
+}
+
 /// Result of a strictly read-only `reg | 0x40` register probe/dump.
 #[derive(Debug, Clone)]
 pub struct Stage1bRegisterDumpReport {
     pub spidev_path: PathBuf,
     pub spi_sysfs: SpiSysfsMetadata,
+    pub requested_count: usize,
     pub values: Vec<(u8, u8)>,
+    pub aborted: Option<RegisterReadAbort>,
+    pub warnings: Vec<String>,
     pub stats_before: SpiStatisticsSnapshot,
     pub stats_after: SpiStatisticsSnapshot,
     pub stats_delta: SpiStatisticsDelta,
@@ -176,11 +187,15 @@ pub struct Stage1bRegisterDumpReport {
 
 /// Reads one or more sensor registers (`0x00..=0x3F`) strictly via `reg | 0x40`
 /// without changing active register page (`0x07`) or issuing any writes.
-pub fn run_stage1b_register_reads<T: SpiTransport>(
+///
+/// If an error or timeout occurs mid-dump, `stats_after` is still snapshotted and
+/// partial values + exact sysfs delta + abort details are preserved in the report.
+pub fn run_stage1b_register_reads<P: SpiRegisterReadProbe>(
     sysfs: &SysfsRoot,
     targets: &Stage1aTargets,
-    transport: &mut T,
+    probe: &P,
     regs: &[u8],
+    timeout_warn_threshold: Duration,
 ) -> Result<Stage1bRegisterDumpReport, TransportError> {
     if regs.is_empty() {
         return Err(TransportError::SafetyCheckFailed {
@@ -196,24 +211,48 @@ pub fn run_stage1b_register_reads<T: SpiTransport>(
         validate_readonly_reg_tx(reg | 0x40)?;
     }
 
-    let (spi_sysfs, _) = validate_sysfs_spidev_binding(sysfs, targets)?;
+    let (spi_sysfs, bufsiz) = validate_sysfs_spidev_binding(sysfs, targets)?;
     let stats_before = sysfs.read_spi_statistics(&targets.expected_spi_device)?;
 
     let mut values = Vec::with_capacity(regs.len());
-    for &reg in regs {
-        let val = transport.read_register_byte(reg)?;
-        values.push((reg, val));
+    let mut warnings = Vec::new();
+    let mut aborted = None;
+
+    for (idx, &reg) in regs.iter().enumerate() {
+        match probe.read_register_byte(&targets.spidev_path, reg, bufsiz) {
+            Ok(xfer) => {
+                if xfer.elapsed > timeout_warn_threshold {
+                    warnings.push(format!(
+                        "reg 0x{reg:02X} transfer took {:?} (exceeded {:?} threshold)",
+                        xfer.elapsed, timeout_warn_threshold
+                    ));
+                }
+                values.push((reg, xfer.raw_value));
+            }
+            Err(err) => {
+                aborted = Some(RegisterReadAbort {
+                    reg,
+                    attempted_index: idx,
+                    error: err.to_string(),
+                });
+                break;
+            }
+        }
     }
 
     let stats_after = sysfs.read_spi_statistics(&targets.expected_spi_device)?;
     let stats_delta = stats_before.diff(&stats_after);
-    let n = regs.len() as u64;
-    let delta_verification = InfoDeltaVerification::verify(n, n * 2, n, n, &stats_delta);
+    let completed = values.len() as u64;
+    let delta_verification =
+        InfoDeltaVerification::verify(completed, completed * 2, completed, completed, &stats_delta);
 
     Ok(Stage1bRegisterDumpReport {
         spidev_path: targets.spidev_path.clone(),
         spi_sysfs,
+        requested_count: regs.len(),
         values,
+        aborted,
+        warnings,
         stats_before,
         stats_after,
         stats_delta,
@@ -474,44 +513,47 @@ mod tests {
         let _ = fs::remove_dir_all(&root_ok);
     }
 
-    struct MockRegSpiTransport {
+    struct MockRegReadProbe {
         stats_dir: PathBuf,
-        observed_txs: Vec<Vec<u8>>,
+        observed_cmds: RefCell<Vec<u8>>,
         response_map: [u8; 64],
+        fail_on_reg: Option<u8>,
+        elapsed: Duration,
     }
 
-    impl SpiTransport for MockRegSpiTransport {
-        fn device_path(&self) -> &Path {
-            Path::new("/dev/spidev0.0")
-        }
-
-        fn max_bufsiz(&self) -> usize {
-            4096
-        }
-
-        fn preflight_config(&self) -> SpidevConfig {
-            SpidevConfig {
-                mode32: 0,
-                bits_per_word: 8,
-                lsb_first: false,
-                max_speed_hz: 12_000_000,
+    impl SpiRegisterReadProbe for MockRegReadProbe {
+        fn read_register_byte(
+            &self,
+            dev_path: &Path,
+            reg: u8,
+            _max_bufsiz: usize,
+        ) -> Result<crate::spidev::RegisterTransferResult, TransportError> {
+            let tx_cmd = reg | 0x40;
+            self.observed_cmds.borrow_mut().push(tx_cmd);
+            if self.fail_on_reg == Some(reg) {
+                return Err(TransportError::TimedOut {
+                    path: dev_path.to_path_buf(),
+                    operation: format!("reading reg 0x{reg:02X}"),
+                });
             }
-        }
-
-        fn write_command(&mut self, _tx: &[u8]) -> Result<(), TransportError> {
-            unreachable!("read-only test must not issue write_command")
-        }
-
-        fn write_then_read(&mut self, tx: &[u8], rx: &mut [u8]) -> Result<(), TransportError> {
-            self.observed_txs.push(tx.to_vec());
-            let reg = tx[0] & 0x3F;
-            rx[0] = self.response_map[reg as usize];
             bump_counter(&self.stats_dir.join("messages"), 1);
             bump_counter(&self.stats_dir.join("transfers"), 2);
             bump_counter(&self.stats_dir.join("bytes"), 2);
             bump_counter(&self.stats_dir.join("bytes_tx"), 1);
             bump_counter(&self.stats_dir.join("bytes_rx"), 1);
-            Ok(())
+            Ok(crate::spidev::RegisterTransferResult {
+                reg,
+                tx_cmd,
+                raw_value: self.response_map[reg as usize],
+                bytes_transferred: 2,
+                elapsed: self.elapsed,
+                preflight_config: SpidevConfig {
+                    mode32: 0,
+                    bits_per_word: 8,
+                    lsb_first: false,
+                    max_speed_hz: 12_000_000,
+                },
+            })
         }
     }
 
@@ -520,25 +562,30 @@ mod tests {
         let root = setup_mock_sysfs("regdump", Some("spidev"), Some("4096"));
         let stats_dir = root.join("sys/bus/spi/devices/spi-ELAN7001:00/statistics");
         let mut resp = [0u8; 64];
-        resp[0x00] = 0x5A;
+        resp[0x07] = 0x00;
         resp[0x17] = 0x12;
 
-        let mut transport = MockRegSpiTransport {
+        let probe = MockRegReadProbe {
             stats_dir,
-            observed_txs: Vec::new(),
+            observed_cmds: RefCell::new(Vec::new()),
             response_map: resp,
+            fail_on_reg: None,
+            elapsed: Duration::from_micros(90),
         };
 
         let report = run_stage1b_register_reads(
             &SysfsRoot::new(root.join("sys")),
             &Stage1aTargets::default(),
-            &mut transport,
-            &[0x00, 0x17],
+            &probe,
+            &[0x07, 0x17],
+            Duration::from_millis(50),
         )
         .unwrap();
 
-        assert_eq!(report.values, vec![(0x00, 0x5A), (0x17, 0x12)]);
-        assert_eq!(transport.observed_txs, vec![vec![0x40], vec![0x57]]);
+        assert!(report.aborted.is_none());
+        assert_eq!(report.requested_count, 2);
+        assert_eq!(report.values, vec![(0x07, 0x00), (0x17, 0x12)]);
+        assert_eq!(*probe.observed_cmds.borrow(), vec![0x47, 0x57]);
         assert!(report.delta_verification.exact_match);
         assert_eq!(report.stats_delta.messages, 2);
         assert_eq!(report.stats_delta.transfers, 4);
@@ -548,11 +595,47 @@ mod tests {
         let err = run_stage1b_register_reads(
             &SysfsRoot::new(root.join("sys")),
             &Stage1aTargets::default(),
-            &mut transport,
+            &probe,
             &[0x40],
+            Duration::from_millis(50),
         )
         .unwrap_err();
         assert!(matches!(err, TransportError::SafetyCheckFailed { .. }));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stage1b_register_reads_preserve_partial_values_and_stats_on_mid_dump_failure() {
+        let root = setup_mock_sysfs("regdump_partial", Some("spidev"), Some("4096"));
+        let stats_dir = root.join("sys/bus/spi/devices/spi-ELAN7001:00/statistics");
+        let mut resp = [0u8; 64];
+        resp[0x07] = 0xAA;
+        resp[0x17] = 0xBB;
+
+        let probe = MockRegReadProbe {
+            stats_dir,
+            observed_cmds: RefCell::new(Vec::new()),
+            response_map: resp,
+            fail_on_reg: Some(0x27),
+            elapsed: Duration::from_millis(60),
+        };
+
+        let report = run_stage1b_register_reads(
+            &SysfsRoot::new(root.join("sys")),
+            &Stage1aTargets::default(),
+            &probe,
+            &[0x07, 0x17, 0x27, 0x28],
+            Duration::from_millis(50),
+        )
+        .unwrap();
+
+        assert_eq!(report.requested_count, 4);
+        assert_eq!(report.values, vec![(0x07, 0xAA), (0x17, 0xBB)]);
+        assert_eq!(report.warnings.len(), 2);
+        assert!(report.delta_verification.exact_match);
+        let abort = report.aborted.expect("expected mid-dump abort");
+        assert_eq!(abort.reg, 0x27);
+        assert_eq!(abort.attempted_index, 2);
         let _ = fs::remove_dir_all(&root);
     }
 }
