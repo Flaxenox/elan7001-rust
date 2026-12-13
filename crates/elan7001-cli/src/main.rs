@@ -99,6 +99,7 @@ fn main() -> ExitCode {
             finger,
             samples,
             store_dir,
+            replace,
             confirm_write,
             allow_hid_reset,
         }) => run_enroll_hw(
@@ -106,6 +107,7 @@ fn main() -> ExitCode {
             &finger,
             samples,
             store_dir.as_deref(),
+            replace,
             confirm_write,
             allow_hid_reset,
         ),
@@ -118,7 +120,7 @@ fn main() -> ExitCode {
             min_inliers,
         }) => run_verify_hw(
             &user,
-            &finger,
+            finger.as_deref(),
             store_dir.as_deref(),
             confirm_write,
             allow_hid_reset,
@@ -129,23 +131,43 @@ fn main() -> ExitCode {
             user,
             finger,
             store_dir,
+            system_store,
+            replace,
             files,
-        }) => run_offline_enroll_pgm(&user, &finger, store_dir.as_deref(), &files),
+        }) => run_offline_enroll_pgm(
+            &user,
+            &finger,
+            store_dir.as_deref(),
+            system_store,
+            replace,
+            &files,
+        ),
         Ok(ExtendedCommand::VerifyPgm {
             user,
             finger,
             store_dir,
+            system_store,
             probe,
             min_inliers,
-        }) => run_offline_verify_pgm(&user, &finger, store_dir.as_deref(), &probe, min_inliers),
-        Ok(ExtendedCommand::ListTemplates { user, store_dir }) => {
-            run_list_templates(user.as_deref(), store_dir.as_deref())
-        }
+        }) => run_offline_verify_pgm(
+            &user,
+            &finger,
+            store_dir.as_deref(),
+            system_store,
+            &probe,
+            min_inliers,
+        ),
+        Ok(ExtendedCommand::ListTemplates {
+            user,
+            store_dir,
+            system_store,
+        }) => run_list_templates(user.as_deref(), store_dir.as_deref(), system_store),
         Ok(ExtendedCommand::DeleteTemplate {
             user,
             finger,
             store_dir,
-        }) => run_delete_template(&user, &finger, store_dir.as_deref()),
+            system_store,
+        }) => run_delete_template(&user, &finger, store_dir.as_deref(), system_store),
         Ok(ExtendedCommand::Help) => {
             println!("{}", extended_usage_text());
             ExitCode::SUCCESS

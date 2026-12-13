@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added (Enrollment/Verification Hardening & Standalone `pam_elan7001.so`)
+- Added `crates/elan7001-pam` (`cdylib` target `libpam_elan7001.so`) linking runtime `libpam.so.0` and exporting `pam_sm_authenticate` / `pam_sm_setcred` wrapped in `catch_unwind`: returns `PAM_IGNORE` for `root` (unless `allow_root`), empty users, or unenrolled users without touching SPI, `PAM_AUTHINFO_UNAVAIL` on sensor/buffer errors, `PAM_SUCCESS` on match against `/var/lib/elan7001/templates`, and `PAM_AUTH_ERR` after `tries` mismatches so PAM falls back cleanly to `pam_unix.so` password auth.
+- Hardened `TemplateStore` (`elan7001-matcher`): added `default_system_dir()` (`/var/lib/elan7001/templates`), `exists()`, `save_with_policy(..., replace)` (`StoreError::AlreadyExists` anti-clobber), and `load_all_for_user()` (tolerates corrupt individual files cleanly).
+- Hardened `elan7001-cli` `enroll` / `enroll-pgm` with `--replace` anti-clobber preflight, multi-sample finger-lift wait (`FingerPresence::Empty` polling between captures), zero retained images during live `enroll`/`verify`, `--system` store option, and multi-finger default in live `verify` when `--finger` is omitted.
+- Updated [docs/DESKTOP_INTEGRATION.md](docs/DESKTOP_INTEGRATION.md) with Ubuntu host PAM/GDM findings (`gdm-fingerprint` vs. `sudo` / `gdm-password`), `spidev.bufsiz=32768` persistence, backup, and instant rollback instructions.
+
 ### Added & Verified (First Hardware Capture Investigation)
 - Verified first empty-sensor `capture-raw --single-frame` run on ASUS VivoBook X415EA (`init_status=0x41`, `post_reset=0x01` **without** HID reset, `gdac=0x0A4` in `7` iters, mean `3004`, `150,147` SPI bytes, `0` errors, `0` timeouts) and documented full pixel/byte analysis in [docs/CAPTURE_PIPELINE_AUDIT.md](docs/CAPTURE_PIPELINE_AUDIT.md) and [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
 - Added `--bg-out <bg.bin>` option to `capture-raw` (protected by the same pre-SPI no-clobber `--overwrite` guard as `--out` and `--raw-out`) so raw foreground and background pedestals can be captured alongside PGM output.

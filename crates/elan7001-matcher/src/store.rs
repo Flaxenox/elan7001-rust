@@ -18,7 +18,15 @@ pub enum StoreError {
     InvalidIdentifier(String),
     Io(String),
     CorruptTemplate(String),
-    NotFound { user: String, finger: String },
+    NotFound {
+        user: String,
+        finger: String,
+    },
+    AlreadyExists {
+        user: String,
+        finger: String,
+        path: PathBuf,
+    },
 }
 
 impl fmt::Display for StoreError {
@@ -36,6 +44,11 @@ impl fmt::Display for StoreError {
                     "no enrolled template for user '{user}' finger '{finger}'"
                 )
             }
+            Self::AlreadyExists { user, finger, path } => write!(
+                f,
+                "template for {user}/{finger} already exists at '{}' (use --replace to overwrite)",
+                path.display()
+            ),
         }
     }
 }
@@ -69,8 +82,18 @@ impl TemplateStore {
         PathBuf::from(".elan7001-templates")
     }
 
+    /// Root-owned default system template store used by PAM and privileged `enroll`/`verify`.
+    pub fn default_system_dir() -> PathBuf {
+        PathBuf::from("/var/lib/elan7001/templates")
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    pub fn exists(&self, user: &str, finger: &str) -> Result<bool, StoreError> {
+        let path = self.template_path(user, finger)?;
+        Ok(path.exists())
     }
 
     fn validate_ident(ident: &str) -> Result<(), StoreError> {
@@ -101,9 +124,21 @@ impl TemplateStore {
         Ok(())
     }
 
-    /// Saves or overwrites a user/finger `EnrollmentTemplate` atomically with `0600` permissions.
-    pub fn save(&self, template: &EnrollmentTemplate) -> Result<PathBuf, StoreError> {
+    /// Saves a user/finger `EnrollmentTemplate` atomically with `0600` permissions,
+    /// refusing to overwrite existing enrollment unless `replace == true`.
+    pub fn save_with_policy(
+        &self,
+        template: &EnrollmentTemplate,
+        replace: bool,
+    ) -> Result<PathBuf, StoreError> {
         let path = self.template_path(&template.user, &template.finger)?;
+        if !replace && path.exists() {
+            return Err(StoreError::AlreadyExists {
+                user: template.user.clone(),
+                finger: template.finger.clone(),
+                path,
+            });
+        }
         Self::ensure_secure_dir(&self.root)?;
         if let Some(parent) = path.parent() {
             Self::ensure_secure_dir(parent)?;
@@ -118,6 +153,36 @@ impl TemplateStore {
         fs::rename(&tmp_path, &path)
             .map_err(|e| StoreError::Io(format!("rename '{}': {e}", path.display())))?;
         Ok(path)
+    }
+
+    /// Saves or overwrites a user/finger `EnrollmentTemplate` atomically with `0600` permissions.
+    pub fn save(&self, template: &EnrollmentTemplate) -> Result<PathBuf, StoreError> {
+        self.save_with_policy(template, true)
+    }
+
+    /// Loads all valid enrolled finger templates for `user`, skipping corrupt entries cleanly.
+    pub fn load_all_for_user(&self, user: &str) -> Result<Vec<EnrollmentTemplate>, StoreError> {
+        Self::validate_ident(user)?;
+        let user_dir = self.root.join(user);
+        if !user_dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        let entries = fs::read_dir(&user_dir)
+            .map_err(|e| StoreError::Io(format!("read_dir '{}': {e}", user_dir.display())))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| StoreError::Io(e.to_string()))?;
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) == Some("tpl") {
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    if let Ok(tpl) = self.load(user, stem) {
+                        out.push(tpl);
+                    }
+                }
+            }
+        }
+        out.sort_by(|a, b| a.finger.cmp(&b.finger));
+        Ok(out)
     }
 
     pub fn load(&self, user: &str, finger: &str) -> Result<EnrollmentTemplate, StoreError> {

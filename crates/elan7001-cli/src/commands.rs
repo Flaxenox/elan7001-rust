@@ -51,12 +51,13 @@ pub enum ExtendedCommand {
         finger: String,
         samples: usize,
         store_dir: Option<PathBuf>,
+        replace: bool,
         confirm_write: bool,
         allow_hid_reset: bool,
     },
     VerifyHw {
         user: String,
-        finger: String,
+        finger: Option<String>,
         store_dir: Option<PathBuf>,
         confirm_write: bool,
         allow_hid_reset: bool,
@@ -69,23 +70,28 @@ pub enum ExtendedCommand {
         user: String,
         finger: String,
         store_dir: Option<PathBuf>,
+        system_store: bool,
+        replace: bool,
         files: Vec<PathBuf>,
     },
     VerifyPgm {
         user: String,
         finger: String,
         store_dir: Option<PathBuf>,
+        system_store: bool,
         probe: PathBuf,
         min_inliers: usize,
     },
     ListTemplates {
         user: Option<String>,
         store_dir: Option<PathBuf>,
+        system_store: bool,
     },
     DeleteTemplate {
         user: String,
         finger: String,
         store_dir: Option<PathBuf>,
+        system_store: bool,
     },
     Help,
 }
@@ -102,14 +108,14 @@ pub fn extended_usage_text() -> &'static str {
        elan7001-cli dump-regs [--include-unverified-0x00-0x3f]\n\n\
      STATE-CHANGING HARDWARE OPERATIONS (require --confirm-hardware-write & spidev.bufsiz >= 16640):\n    \
        elan7001-cli capture-raw --out <img.pgm> [--raw-out <fg.bin>] [--bg-out <bg.bin>] [--single-frame] [--overwrite] --confirm-hardware-write [--allow-hid-reset] [--timeout-ms 5000] [--no-smooth]\n    \
-       elan7001-cli enroll --user <user> --finger <finger> [--samples 5] [--store <dir>] --confirm-hardware-write [--allow-hid-reset]\n    \
-       elan7001-cli verify --user <user> --finger <finger> [--store <dir>] [--min-inliers 8] --confirm-hardware-write [--allow-hid-reset]\n\n\
+       elan7001-cli enroll --user <user> --finger <finger> [--samples 5] [--replace] [--store <dir>] --confirm-hardware-write [--allow-hid-reset]\n    \
+       elan7001-cli verify --user <user> [--finger <finger>] [--store <dir>] [--min-inliers 8] --confirm-hardware-write [--allow-hid-reset]\n\n\
      OFFLINE PGM & TEMPLATE MANAGEMENT (no hardware access):\n    \
        elan7001-cli inspect-pgm <img.pgm>\n    \
-       elan7001-cli enroll-pgm <user> <finger> [--store <dir>] <img1.pgm> [img2.pgm ...]\n    \
-       elan7001-cli verify-pgm <user> <finger> [--store <dir>] [--min-inliers 8] <probe.pgm>\n    \
-       elan7001-cli list-templates [--user <user>] [--store <dir>]\n    \
-       elan7001-cli delete-template <user> <finger> [--store <dir>]\n    \
+       elan7001-cli enroll-pgm <user> <finger> [--replace] [--system|--store <dir>] <img1.pgm> [img2.pgm ...]\n    \
+       elan7001-cli verify-pgm <user> <finger> [--system|--store <dir>] [--min-inliers 8] <probe.pgm>\n    \
+       elan7001-cli list-templates [--user <user>] [--system|--store <dir>]\n    \
+       elan7001-cli delete-template <user> <finger> [--system|--store <dir>]\n    \
        elan7001-cli --help"
 }
 
@@ -251,6 +257,7 @@ fn parse_enroll_hw(args: &[String]) -> Result<ExtendedCommand, String> {
     let mut finger: Option<String> = None;
     let mut samples = 5usize;
     let mut store_dir: Option<PathBuf> = None;
+    let mut replace = false;
     let mut confirm_write = false;
     let mut allow_hid_reset = false;
 
@@ -265,6 +272,7 @@ fn parse_enroll_hw(args: &[String]) -> Result<ExtendedCommand, String> {
                     .map_err(|e| format!("invalid --samples: {e}"))?;
             }
             "--store" => store_dir = Some(PathBuf::from(take_opt_val(args, &mut i, "--store")?)),
+            "--replace" => replace = true,
             "--confirm-hardware-write" => confirm_write = true,
             "--allow-hid-reset" => allow_hid_reset = true,
             "--allow-split-cs" => {
@@ -280,6 +288,7 @@ fn parse_enroll_hw(args: &[String]) -> Result<ExtendedCommand, String> {
         finger: finger.ok_or("enroll requires --finger <finger>")?,
         samples: samples.max(1),
         store_dir,
+        replace,
         confirm_write,
         allow_hid_reset,
     })
@@ -316,7 +325,7 @@ fn parse_verify_hw(args: &[String]) -> Result<ExtendedCommand, String> {
 
     Ok(ExtendedCommand::VerifyHw {
         user: user.ok_or("verify requires --user <user>")?,
-        finger: finger.ok_or("verify requires --finger <finger>")?,
+        finger,
         store_dir,
         confirm_write,
         allow_hid_reset,
@@ -327,10 +336,14 @@ fn parse_verify_hw(args: &[String]) -> Result<ExtendedCommand, String> {
 fn parse_enroll_pgm(args: &[String]) -> Result<ExtendedCommand, String> {
     let mut positionals = Vec::new();
     let mut store_dir: Option<PathBuf> = None;
+    let mut system_store = false;
+    let mut replace = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--store" => store_dir = Some(PathBuf::from(take_opt_val(args, &mut i, "--store")?)),
+            "--system" => system_store = true,
+            "--replace" => replace = true,
             other if other.starts_with('-') => {
                 return Err(format!("unknown flag for enroll-pgm: '{other}'"));
             }
@@ -345,6 +358,8 @@ fn parse_enroll_pgm(args: &[String]) -> Result<ExtendedCommand, String> {
         user: positionals[0].clone(),
         finger: positionals[1].clone(),
         store_dir,
+        system_store,
+        replace,
         files: positionals[2..].iter().map(PathBuf::from).collect(),
     })
 }
@@ -352,11 +367,13 @@ fn parse_enroll_pgm(args: &[String]) -> Result<ExtendedCommand, String> {
 fn parse_verify_pgm(args: &[String]) -> Result<ExtendedCommand, String> {
     let mut positionals = Vec::new();
     let mut store_dir: Option<PathBuf> = None;
+    let mut system_store = false;
     let mut min_inliers = MatcherConfig::default().min_inliers;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--store" => store_dir = Some(PathBuf::from(take_opt_val(args, &mut i, "--store")?)),
+            "--system" => system_store = true,
             "--min-inliers" => {
                 min_inliers = take_opt_val(args, &mut i, "--min-inliers")?
                     .parse()
@@ -376,6 +393,7 @@ fn parse_verify_pgm(args: &[String]) -> Result<ExtendedCommand, String> {
         user: positionals[0].clone(),
         finger: positionals[1].clone(),
         store_dir,
+        system_store,
         probe: PathBuf::from(&positionals[2]),
         min_inliers,
     })
@@ -384,25 +402,33 @@ fn parse_verify_pgm(args: &[String]) -> Result<ExtendedCommand, String> {
 fn parse_list_templates(args: &[String]) -> Result<ExtendedCommand, String> {
     let mut user: Option<String> = None;
     let mut store_dir: Option<PathBuf> = None;
+    let mut system_store = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--user" => user = Some(take_opt_val(args, &mut i, "--user")?),
             "--store" => store_dir = Some(PathBuf::from(take_opt_val(args, &mut i, "--store")?)),
+            "--system" => system_store = true,
             other => return Err(format!("unknown flag for list-templates: '{other}'")),
         }
         i += 1;
     }
-    Ok(ExtendedCommand::ListTemplates { user, store_dir })
+    Ok(ExtendedCommand::ListTemplates {
+        user,
+        store_dir,
+        system_store,
+    })
 }
 
 fn parse_delete_template(args: &[String]) -> Result<ExtendedCommand, String> {
     let mut positionals = Vec::new();
     let mut store_dir: Option<PathBuf> = None;
+    let mut system_store = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--store" => store_dir = Some(PathBuf::from(take_opt_val(args, &mut i, "--store")?)),
+            "--system" => system_store = true,
             other if other.starts_with('-') => {
                 return Err(format!("unknown flag for delete-template: '{other}'"));
             }
@@ -417,6 +443,7 @@ fn parse_delete_template(args: &[String]) -> Result<ExtendedCommand, String> {
         user: positionals[0].clone(),
         finger: positionals[1].clone(),
         store_dir,
+        system_store,
     })
 }
 
@@ -796,16 +823,41 @@ pub fn run_capture_raw(opts: &CaptureRawOptions<'_>) -> ExitCode {
     }
 }
 
+fn resolve_store(store_dir: Option<&Path>, system_store: bool) -> TemplateStore {
+    TemplateStore::new(match store_dir {
+        Some(dir) => dir.to_path_buf(),
+        None if system_store => TemplateStore::default_system_dir(),
+        None => TemplateStore::default_user_dir(),
+    })
+}
+
 pub fn run_enroll_hw(
     user: &str,
     finger: &str,
     samples_target: usize,
     store_dir: Option<&Path>,
+    replace: bool,
     confirm_write: bool,
     allow_hid_reset: bool,
 ) -> ExitCode {
     if let Err(code) = require_hardware_write_confirmation(confirm_write, "enroll") {
         return code;
+    }
+
+    let store = resolve_store(store_dir, true);
+    match store.exists(user, finger) {
+        Ok(true) if !replace => {
+            eprintln!(
+                "error: enrollment for {user}/{finger} already exists in '{}'. Pass --replace explicitly to overwrite.",
+                store.root().display()
+            );
+            return ExitCode::from(2);
+        }
+        Err(err) => {
+            eprintln!("error: invalid target identifier: {err}");
+            return ExitCode::from(2);
+        }
+        _ => {}
     }
 
     let (mut spi, cfg, cal) = match open_calibrated_session(allow_hid_reset, true) {
@@ -816,17 +868,12 @@ pub fn run_enroll_hw(
         }
     };
 
-    let store = TemplateStore::new(
-        store_dir
-            .map(PathBuf::from)
-            .unwrap_or_else(TemplateStore::default_user_dir),
-    );
     let mut tpl = EnrollmentTemplate::new(user, finger);
     let mut session = CaptureSession::new(&mut spi);
 
     for idx in 1..=samples_target {
-        eprintln!("[{idx}/{samples_target}] Place finger '{finger}' on ELAN7001 sensor...");
-        let deadline = Instant::now() + Duration::from_secs(10);
+        eprintln!("[{idx}/{samples_target}] Place finger '{finger}' cleanly on ELAN7001 sensor...");
+        let deadline = Instant::now() + Duration::from_secs(12);
         loop {
             match session.capture_and_process_frame(&cfg, Some(&cal.background_frame)) {
                 Ok((_raw, processed, presence, _stats)) => {
@@ -838,8 +885,21 @@ pub fn run_enroll_hw(
                                     sample.keypoints.len()
                                 );
                                 tpl.push_sample(sample);
-                                eprintln!("  Lift finger briefly before next sample...");
-                                std::thread::sleep(Duration::from_millis(700));
+                                if idx < samples_target {
+                                    eprintln!("  Lift finger off sensor before next sample...");
+                                    let lift_deadline = Instant::now() + Duration::from_secs(4);
+                                    while Instant::now() < lift_deadline {
+                                        match session.capture_and_process_frame(
+                                            &cfg,
+                                            Some(&cal.background_frame),
+                                        ) {
+                                            Ok((_r, _p, FingerPresence::Empty, _s)) => break,
+                                            Ok(_) => std::thread::sleep(Duration::from_millis(80)),
+                                            Err(_) => break,
+                                        }
+                                    }
+                                    std::thread::sleep(Duration::from_millis(200));
+                                }
                                 break;
                             }
                             Err(err) => {
@@ -861,9 +921,12 @@ pub fn run_enroll_hw(
         }
     }
 
-    match store.save(&tpl) {
+    match store.save_with_policy(&tpl, replace) {
         Ok(path) => {
-            println!("Enrolled template saved to '{}'", path.display());
+            println!(
+                "Enrolled template saved to '{}' (mode 0600)",
+                path.display()
+            );
             ExitCode::SUCCESS
         }
         Err(err) => {
@@ -875,7 +938,7 @@ pub fn run_enroll_hw(
 
 pub fn run_verify_hw(
     user: &str,
-    finger: &str,
+    finger: Option<&str>,
     store_dir: Option<&Path>,
     confirm_write: bool,
     allow_hid_reset: bool,
@@ -885,17 +948,29 @@ pub fn run_verify_hw(
         return code;
     }
 
-    let store = TemplateStore::new(
-        store_dir
-            .map(PathBuf::from)
-            .unwrap_or_else(TemplateStore::default_user_dir),
-    );
-    let tpl = match store.load(user, finger) {
-        Ok(t) => t,
-        Err(err) => {
-            eprintln!("error: {err}");
-            return ExitCode::from(1);
-        }
+    let store = resolve_store(store_dir, true);
+    let templates = match finger {
+        Some(f) if f != "any" && f != "all" => match store.load(user, f) {
+            Ok(t) => vec![t],
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::from(1);
+            }
+        },
+        _ => match store.load_all_for_user(user) {
+            Ok(list) if !list.is_empty() => list,
+            Ok(_) => {
+                eprintln!(
+                    "error: no enrolled templates found for user '{user}' in '{}'",
+                    store.root().display()
+                );
+                return ExitCode::from(1);
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::from(1);
+            }
+        },
     };
 
     let (mut spi, cfg, cal) = match open_calibrated_session(allow_hid_reset, true) {
@@ -906,7 +981,10 @@ pub fn run_verify_hw(
         }
     };
 
-    eprintln!("Place finger '{finger}' for user '{user}' on ELAN7001 sensor...");
+    eprintln!(
+        "Place enrolled finger ({}) for user '{user}' on ELAN7001 sensor...",
+        finger.unwrap_or("any enrolled finger")
+    );
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut session = CaptureSession::new(&mut spi);
     loop {
@@ -918,20 +996,40 @@ pub fn run_verify_hw(
                             min_inliers,
                             ..Default::default()
                         };
-                        let res = verify_probe(&probe, &tpl, mcfg);
-                        println!(
-                            "Verify result: {:?} (inliers={}, putative={}, mean_cos={:.3}, rot={:.1} deg, best_sample={})",
-                            res.outcome,
-                            res.inliers,
-                            res.putative_pairs,
-                            res.mean_inlier_cosine,
-                            res.estimated_rotation_deg,
-                            res.best_sample_index
-                        );
-                        return match res.outcome {
-                            MatchOutcome::Match { .. } => ExitCode::SUCCESS,
-                            MatchOutcome::NoMatch { .. } => ExitCode::from(1),
-                        };
+                        let mut best_finger = String::new();
+                        let mut best_res: Option<elan7001_matcher::DetailedMatchResult> = None;
+                        for tpl in &templates {
+                            let res = verify_probe(&probe, tpl, mcfg);
+                            let replace_best = match &best_res {
+                                None => true,
+                                Some(prev) => res.inliers > prev.inliers,
+                            };
+                            if replace_best {
+                                best_finger = tpl.finger.clone();
+                                best_res = Some(res);
+                            }
+                            if matches!(
+                                best_res.as_ref().map(|r| r.outcome),
+                                Some(MatchOutcome::Match { .. })
+                            ) {
+                                break;
+                            }
+                        }
+                        if let Some(res) = best_res {
+                            println!(
+                                "Verify {user}/{best_finger}: {:?} (inliers={}, putative={}, mean_cos={:.3}, rot={:.1} deg, best_sample={})",
+                                res.outcome,
+                                res.inliers,
+                                res.putative_pairs,
+                                res.mean_inlier_cosine,
+                                res.estimated_rotation_deg,
+                                res.best_sample_index
+                            );
+                            return match res.outcome {
+                                MatchOutcome::Match { .. } => ExitCode::SUCCESS,
+                                MatchOutcome::NoMatch { .. } => ExitCode::from(1),
+                            };
+                        }
                     }
                 }
                 if Instant::now() >= deadline {
@@ -1002,13 +1100,26 @@ pub fn run_offline_enroll_pgm(
     user: &str,
     finger: &str,
     store_dir: Option<&Path>,
+    system_store: bool,
+    replace: bool,
     files: &[PathBuf],
 ) -> ExitCode {
-    let store = TemplateStore::new(
-        store_dir
-            .map(PathBuf::from)
-            .unwrap_or_else(TemplateStore::default_user_dir),
-    );
+    let store = resolve_store(store_dir, system_store);
+    match store.exists(user, finger) {
+        Ok(true) if !replace => {
+            eprintln!(
+                "error: template for {user}/{finger} already exists in '{}'. Pass --replace explicitly to overwrite.",
+                store.root().display()
+            );
+            return ExitCode::from(2);
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(2);
+        }
+        _ => {}
+    }
+
     let mut tpl = EnrollmentTemplate::new(user, finger);
     for file in files {
         let frame = match read_pgm_p5(file) {
@@ -1032,7 +1143,7 @@ pub fn run_offline_enroll_pgm(
         );
         tpl.push_sample(sample);
     }
-    match store.save(&tpl) {
+    match store.save_with_policy(&tpl, replace) {
         Ok(saved) => {
             println!(
                 "Enrolled {} sample(s) for {user}/{finger} -> '{}'",
@@ -1052,14 +1163,11 @@ pub fn run_offline_verify_pgm(
     user: &str,
     finger: &str,
     store_dir: Option<&Path>,
+    system_store: bool,
     probe_path: &Path,
     min_inliers: usize,
 ) -> ExitCode {
-    let store = TemplateStore::new(
-        store_dir
-            .map(PathBuf::from)
-            .unwrap_or_else(TemplateStore::default_user_dir),
-    );
+    let store = resolve_store(store_dir, system_store);
     let tpl = match store.load(user, finger) {
         Ok(t) => t,
         Err(err) => {
@@ -1102,12 +1210,12 @@ pub fn run_offline_verify_pgm(
     }
 }
 
-pub fn run_list_templates(user: Option<&str>, store_dir: Option<&Path>) -> ExitCode {
-    let store = TemplateStore::new(
-        store_dir
-            .map(PathBuf::from)
-            .unwrap_or_else(TemplateStore::default_user_dir),
-    );
+pub fn run_list_templates(
+    user: Option<&str>,
+    store_dir: Option<&Path>,
+    system_store: bool,
+) -> ExitCode {
+    let store = resolve_store(store_dir, system_store);
     match store.list(user) {
         Ok(items) => {
             if items.is_empty() {
@@ -1126,12 +1234,13 @@ pub fn run_list_templates(user: Option<&str>, store_dir: Option<&Path>) -> ExitC
     }
 }
 
-pub fn run_delete_template(user: &str, finger: &str, store_dir: Option<&Path>) -> ExitCode {
-    let store = TemplateStore::new(
-        store_dir
-            .map(PathBuf::from)
-            .unwrap_or_else(TemplateStore::default_user_dir),
-    );
+pub fn run_delete_template(
+    user: &str,
+    finger: &str,
+    store_dir: Option<&Path>,
+    system_store: bool,
+) -> ExitCode {
+    let store = resolve_store(store_dir, system_store);
     match store.delete(user, finger) {
         Ok(()) => {
             println!("Deleted template {user}/{finger}.");
@@ -1291,23 +1400,68 @@ mod tests {
 
         assert_eq!(run_offline_inspect_pgm(&e1), ExitCode::SUCCESS);
         assert_eq!(
-            run_offline_enroll_pgm("alice", "right-thumb", Some(&store_dir), &[e1, e2]),
+            run_offline_enroll_pgm(
+                "alice",
+                "right-thumb",
+                Some(&store_dir),
+                false,
+                false,
+                std::slice::from_ref(&e1),
+            ),
+            ExitCode::SUCCESS
+        );
+        // Refuses silent overwrite without `--replace`.
+        assert_eq!(
+            run_offline_enroll_pgm(
+                "alice",
+                "right-thumb",
+                Some(&store_dir),
+                false,
+                false,
+                std::slice::from_ref(&e2),
+            ),
+            ExitCode::from(2)
+        );
+        // Replacing explicitly updates template cleanly.
+        assert_eq!(
+            run_offline_enroll_pgm(
+                "alice",
+                "right-thumb",
+                Some(&store_dir),
+                false,
+                true,
+                &[e1, e2],
+            ),
             ExitCode::SUCCESS
         );
         assert_eq!(
-            run_list_templates(Some("alice"), Some(&store_dir)),
+            run_list_templates(Some("alice"), Some(&store_dir), false),
             ExitCode::SUCCESS
         );
         assert_eq!(
-            run_offline_verify_pgm("alice", "right-thumb", Some(&store_dir), &probe_ok, 8),
+            run_offline_verify_pgm(
+                "alice",
+                "right-thumb",
+                Some(&store_dir),
+                false,
+                &probe_ok,
+                8
+            ),
             ExitCode::SUCCESS
         );
         assert_ne!(
-            run_offline_verify_pgm("alice", "right-thumb", Some(&store_dir), &probe_bad, 8),
+            run_offline_verify_pgm(
+                "alice",
+                "right-thumb",
+                Some(&store_dir),
+                false,
+                &probe_bad,
+                8
+            ),
             ExitCode::SUCCESS
         );
         assert_eq!(
-            run_delete_template("alice", "right-thumb", Some(&store_dir)),
+            run_delete_template("alice", "right-thumb", Some(&store_dir), false),
             ExitCode::SUCCESS
         );
 

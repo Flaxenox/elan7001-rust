@@ -36,12 +36,12 @@
 - [x] Verify `spidev.bufsiz >= 32768` live on ASUS VivoBook X415EA via zero-traffic `diagnose` (`bufsiz = 32768`, `zero_traffic = true`).
 - [x] Complete final safety review of `capture-raw` (`--allow-split-cs` rejected, no-clobber `--overwrite` guard pre-SPI, `driver=spidev` & `bufsiz>=16640` enforced pre-write, SPI stats delta printed on all paths).
 - [x] Execute first bounded empty-sensor capture (`capture-raw --out /tmp/elan7001-empty.pgm --single-frame --confirm-hardware-write`, `hid_reset=false`): confirmed `0x31` clears `0x41 -> 0x01`, GDAC converged `0x0A4` in `7` iterations (mean `3004`), `+188` msgs / `+221` xfers / `+150,147` bytes (`0` errors, `0` timeouts), and decoded smooth `80×80` noise (`valid=3244`, `invalid=49%`, `mean=7.0`, `stddev_sq=108`).
-- [ ] Capture first **real finger** sample with `--raw-out` and `--bg-out` (plus `--out`) to confirm fingerprint ridge clarity, check whether high skin capacitance clips `0xFFFF` bytes, and verify physical mounting rotation (`Rotate90Left`).
-- [ ] Inspect first real hardware `80×80` PGM captures to verify raw `0xFF` padding vs. fixed-stride layout and physical rotation (`Rotate90Left`).
+- [x] Capture first **real finger** sample (`--out`, `--raw-out`, `--bg-out`): confirmed continuous `80×80` fingerprint ridges (`valid=6400/6400`, `invalid=0%`, local SNR ~45.5 dB, 64 keypoints).
+- [ ] Run small genuine-vs-impostor corpus validation (`3–5` same-finger + `2–3` impostor captures) via `enroll-pgm` / `verify-pgm`.
 
 ## Phase 3: Acquisition, Matching & Desktop Integration
 - [x] Implement `elan7001-capture` (background subtraction, finger-presence detection, quantile contrast normalization, 7-tap Gaussian smoothing, `P5` PGM export, stateful simulator tests).
-- [x] Implement `elan7001-matcher` (quality assessment, local Z-score normalization, `3×3 × 8` oriented gradient keypoints, multi-sample `EnrollmentTemplate`, mutual-NN + 2D rigid RANSAC, `0700`/`0600` XDG `TemplateStore`, synthetic + CLI E2E tests).
-- [x] Research and document GNOME/Linux PAM & D-Bus integration (`docs/DESKTOP_INTEGRATION.md`).
-- [ ] Validate live press-mode capture reliability and tune `QualityConfig` / `MatcherConfig` on real X415EA skin samples (measuring FAR/FRR across fingers and dry/wet presses).
-- [ ] Implement standalone `pam_elan7001.so` / root daemon after real-finger matching is proven reliable.
+- [x] Implement `elan7001-matcher` (quality assessment, local Z-score normalization, `3×3 × 8` oriented gradient keypoints, multi-sample `EnrollmentTemplate`, mutual-NN + 2D rigid RANSAC, `0700`/`0600` `TemplateStore` including root-owned `/var/lib/elan7001/templates` + anti-overwrite `save_with_policy`, synthetic + CLI E2E tests).
+- [x] Harden live `elan7001-cli` `enroll` (finger-lift wait, `--replace` guard, system store default) and `verify` (multi-finger lookup when `--finger` omitted).
+- [x] Implement standalone `crates/elan7001-pam` (`libpam_elan7001.so`) and inspect host `/etc/pam.d/*` (`gdm-fingerprint` D-Bus-only vs. `gdm-password` / `sudo` + `pam_unix.so` fallback).
+- [ ] Validate live `enroll` / `verify` on X415EA hardware, install `pam_elan7001.so` after explicit approval, and test `sudo` + GNOME GDM login/unlock with password fallback.

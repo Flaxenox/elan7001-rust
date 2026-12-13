@@ -53,6 +53,31 @@ If native GNOME Settings UI enrollment + GDM's dedicated `gdm-fingerprint` promp
 
 ---
 
-## 3. Current Project Status Toward Integration
+## 3. Standalone PAM Implementation & Ubuntu Integration (`pam_elan7001.so`)
 
-- **Current Phase:** Offline capture/matching pipeline ready in `elan7001-capture` and `elan7001-matcher`; PAM/D-Bus crate intentionally deferred until live X415EA capture and matcher validation succeed on real finger images.
+### Host Inspection Findings (Ubuntu / GNOME GDM)
+Read-only inspection of this host confirmed:
+- `/etc/pam.d/gdm-fingerprint` requires `pam_fprintd.so`, which communicates exclusively over the `net.reactivated.Fprint` D-Bus interface (`fprintd.service` is `static`/`inactive`). It cannot be extended to call a custom local driver without replacing `fprintd`.
+- `/etc/pam.d/gdm-password` and `/etc/pam.d/sudo` both `@include common-auth`, where `/etc/pam.d/common-auth` starts with:
+  `auth [success=2 default=ignore] pam_unix.so nullok`
+- `/lib/x86_64-linux-gnu/security/` holds PAM modules (`root:root`) and `/lib/x86_64-linux-gnu/libpam.so.0` exports `pam_get_item`, `pam_strerror`, and `pam_get_user`.
+
+### Built Module (`crates/elan7001-pam`)
+- `cargo build --release -p elan7001-pam` produces `target/release/libpam_elan7001.so` exporting `pam_sm_authenticate` and `pam_sm_setcred`.
+- Reads templates exclusively from root-owned `/var/lib/elan7001/templates` (`0700` dirs / `0600` files) by default (`allow_root` is off unless passed explicitly in PAM args).
+- Returns `PAM_IGNORE` (never blocks password auth) for `root` (unless `allow_root`), empty user, or unenrolled users without touching SPI; returns `PAM_AUTHINFO_UNAVAIL` if `/dev/spidev0.0` / `spidev.bufsiz >= 16640` / calibration fails; returns `PAM_SUCCESS` on multi-finger `verify_probe` match; returns `PAM_AUTH_ERR` after `tries` mismatches so PAM falls cleanly through to `pam_unix.so`.
+- Never performs HID reset (`allow_hid_reset: false`).
+
+### Exact Manual Installation, Persistence & Rollback (Run Only After Matcher Validation + User Approval)
+1. Persist `spidev.bufsiz=32768` across reboots:
+   `echo 'options spidev bufsiz=32768' | sudo tee /etc/modprobe.d/spidev-elan7001.conf`
+2. Install shared library (`root:root`, `0755`):
+   `sudo install -m 0755 -o root -g root target/release/libpam_elan7001.so /lib/x86_64-linux-gnu/security/pam_elan7001.so`
+3. Backup PAM configs before any edit:
+   `sudo mkdir -p /root/pam-backup-elan7001 && sudo cp -a /etc/pam.d/sudo /etc/pam.d/gdm-password /etc/pam.d/common-auth /root/pam-backup-elan7001/`
+4. Test on `sudo` first (keep an open root shell!) by placing **before** `@include common-auth` in `/etc/pam.d/sudo`:
+   `auth sufficient pam_elan7001.so timeout=8 tries=2`
+   (Password prompt still runs whenever fingerprint fails, times out, hits an unavailable device, or user is not enrolled.)
+5. After `sudo` works reliably, add the same `auth sufficient pam_elan7001.so timeout=8 tries=2` line before `@include common-auth` in `/etc/pam.d/gdm-password` (for GNOME GDM login & lock screen).
+6. **Instant Rollback:**
+   `sudo cp -a /root/pam-backup-elan7001/{sudo,gdm-password,common-auth} /etc/pam.d/ && sudo rm -f /lib/x86_64-linux-gnu/security/pam_elan7001.so`
