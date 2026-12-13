@@ -2,8 +2,8 @@
 
 Independent userspace Linux fingerprint driver in **Rust** for the **ELAN7001** SPI fingerprint sensor (targeted on the **ASUS VivoBook X415EA**), without depending on `libfprint` or `fprintd`.
 
-> **Development Status:** **Phase 1A — Zero-Traffic Hardware Diagnostics Complete**  
-> The modular 5-crate Rust workspace builds cleanly, passes `cargo test --workspace` (12 unit tests), `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo fmt --all -- --check`, and runs `elan7001-cli diagnose` with verified `zero_traffic=true` (`messages=+0, transfers=+0, bytes=+0`). Awaiting explicit approval before Stage 1B (read-only SPI probe).
+> **Development Status:** **Phase 1A — Zero-Traffic Hardware Diagnostics Complete (Reviewed & Hardened)**  
+> The modular 5-crate Rust workspace builds cleanly, passes `cargo test --workspace` (15 unit tests), `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo fmt --all -- --check`, and verified `elan7001-cli diagnose` on `c7d405b` with `zero_traffic=true` (`messages=+0, transfers=+0, bytes=+0`). Awaiting explicit approval before Stage 1B (read-only SPI probe).
 
 ---
 

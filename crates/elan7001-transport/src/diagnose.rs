@@ -1,6 +1,5 @@
 use std::path::PathBuf;
 
-use crate::error::TransportError;
 use crate::hid_descriptor::{parse_hid_report_descriptor, ParsedHidDescriptor, VendorFeatureMatch};
 use crate::hidraw::{HidrawDeviceDetails, HidrawProbe};
 use crate::spidev::{SpidevConfig, SpidevConfigProbe};
@@ -66,8 +65,8 @@ where
     S: SpidevConfigProbe,
     H: HidrawProbe,
 {
-    let spidev_node_exists = targets.spidev_path.exists();
-    let hidraw_node_exists = targets.hidraw_path.exists();
+    let spidev_node_exists = std::fs::symlink_metadata(&targets.spidev_path).is_ok();
+    let hidraw_node_exists = std::fs::symlink_metadata(&targets.hidraw_path).is_ok();
 
     let stats_before = sysfs
         .read_spi_statistics(&targets.expected_spi_device)
@@ -81,31 +80,17 @@ where
         )
         .map_err(|e| e.to_string());
 
-    let spi_ioctl = if spidev_node_exists {
-        spidev_probe
-            .probe_config(&targets.spidev_path)
-            .map_err(|e| e.to_string())
-    } else {
-        Err(TransportError::NotFound {
-            path: targets.spidev_path.clone(),
-        }
-        .to_string())
-    };
+    let spi_ioctl = spidev_probe
+        .probe_config(&targets.spidev_path)
+        .map_err(|e| e.to_string());
 
     let hid_sysfs = sysfs
         .read_hid_metadata(&targets.hidraw_sysfs_name, &targets.expected_hid_device)
         .map_err(|e| e.to_string());
 
-    let hid_ioctl = if hidraw_node_exists {
-        hidraw_probe
-            .probe_hidraw(&targets.hidraw_path)
-            .map_err(|e| e.to_string())
-    } else {
-        Err(TransportError::NotFound {
-            path: targets.hidraw_path.clone(),
-        }
-        .to_string())
-    };
+    let hid_ioctl = hidraw_probe
+        .probe_hidraw(&targets.hidraw_path)
+        .map_err(|e| e.to_string());
 
     // Prefer live HIDIOCGRDESC bytes if accessible; otherwise fall back to
     // read-only sysfs `report_descriptor` bytes.
@@ -164,6 +149,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::TransportError;
     use std::fs;
     use std::os::unix::fs::symlink;
     use std::path::Path;
@@ -276,6 +262,43 @@ mod tests {
         assert!(report.hid_ioctl.is_ok());
         assert!(report.vendor_feature_0e.is_some());
         assert!(report.stats_delta.unwrap().is_zero_traffic());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preserves_permission_denied_and_not_found_errors_without_masking() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("elan7001_diag_perm_{nonce}"));
+        let sys = root.join("sys");
+        fs::create_dir_all(&sys).unwrap();
+
+        let targets = Stage1aTargets {
+            spidev_path: root.join("dev/missing_spidev"),
+            hidraw_path: root.join("dev/missing_hidraw"),
+            ..Stage1aTargets::default()
+        };
+
+        let report = run_stage1a_diagnose(
+            &SysfsRoot::new(&sys),
+            &targets,
+            &MockSpidevProbe(Err(TransportError::PermissionDenied {
+                path: targets.spidev_path.clone(),
+                operation: "opening spidev read-only".to_string(),
+            })),
+            &MockHidrawProbe(Err(TransportError::PermissionDenied {
+                path: targets.hidraw_path.clone(),
+                operation: "opening hidraw read-only".to_string(),
+            })),
+        );
+
+        assert!(!report.spidev_node_exists);
+        assert!(!report.hidraw_node_exists);
+        assert!(report.spi_ioctl.unwrap_err().contains("permission denied"));
+        assert!(report.hid_ioctl.unwrap_err().contains("permission denied"));
 
         let _ = fs::remove_dir_all(&root);
     }

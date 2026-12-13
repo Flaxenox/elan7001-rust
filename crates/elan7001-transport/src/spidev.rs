@@ -1,32 +1,15 @@
-use std::ffi::{c_int, c_ulong};
 use std::fs::OpenOptions;
 use std::os::fd::AsRawFd;
 use std::path::Path;
 
 use crate::error::TransportError;
+use crate::ioctl_raw::{ioctl_ior, ior, IoctlRequest};
 
-#[cfg(target_env = "musl")]
-type IoctlRequest = c_int;
-#[cfg(not(target_env = "musl"))]
-type IoctlRequest = c_ulong;
-
-extern "C" {
-    fn ioctl(fd: c_int, request: IoctlRequest, ...) -> c_int;
-}
-
-// Derived from <linux/spi/spidev.h> and <asm-generic/ioctl.h>:
-// _IOR('k', nr, type) = (2 << 30) | (sizeof(type) << 16) | (b'k' << 8) | nr
-const SPI_IOC_MAGIC: u32 = b'k' as u32;
-const IOC_READ_DIR: u32 = 2 << 30;
-
-const fn spi_ior(nr: u32, size: u32) -> IoctlRequest {
-    (IOC_READ_DIR | (size << 16) | (SPI_IOC_MAGIC << 8) | nr) as IoctlRequest
-}
-
-pub const SPI_IOC_RD_LSB_FIRST: IoctlRequest = spi_ior(2, std::mem::size_of::<u8>() as u32);
-pub const SPI_IOC_RD_BITS_PER_WORD: IoctlRequest = spi_ior(3, std::mem::size_of::<u8>() as u32);
-pub const SPI_IOC_RD_MAX_SPEED_HZ: IoctlRequest = spi_ior(4, std::mem::size_of::<u32>() as u32);
-pub const SPI_IOC_RD_MODE32: IoctlRequest = spi_ior(5, std::mem::size_of::<u32>() as u32);
+// Derived from <linux/spi/spidev.h> and <asm-generic/ioctl.h>
+pub const SPI_IOC_RD_LSB_FIRST: IoctlRequest = ior(b'k', 2, std::mem::size_of::<u8>() as u32);
+pub const SPI_IOC_RD_BITS_PER_WORD: IoctlRequest = ior(b'k', 3, std::mem::size_of::<u8>() as u32);
+pub const SPI_IOC_RD_MAX_SPEED_HZ: IoctlRequest = ior(b'k', 4, std::mem::size_of::<u32>() as u32);
+pub const SPI_IOC_RD_MODE32: IoctlRequest = ior(b'k', 5, std::mem::size_of::<u32>() as u32);
 
 /// Read-only SPI controller/device settings queried via `SPI_IOC_RD_*` ioctls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,34 +64,38 @@ impl SpidevConfigProbe for LinuxSpidevProbe {
         let mut lsb_first_raw: u8 = 0;
         let mut max_speed_hz: u32 = 0;
 
-        read_ioctl_value(
-            fd,
-            dev_path,
-            SPI_IOC_RD_MODE32,
-            "SPI_IOC_RD_MODE32",
-            &mut mode32,
-        )?;
-        read_ioctl_value(
-            fd,
-            dev_path,
-            SPI_IOC_RD_BITS_PER_WORD,
-            "SPI_IOC_RD_BITS_PER_WORD",
-            &mut bits_per_word,
-        )?;
-        read_ioctl_value(
-            fd,
-            dev_path,
-            SPI_IOC_RD_LSB_FIRST,
-            "SPI_IOC_RD_LSB_FIRST",
-            &mut lsb_first_raw,
-        )?;
-        read_ioctl_value(
-            fd,
-            dev_path,
-            SPI_IOC_RD_MAX_SPEED_HZ,
-            "SPI_IOC_RD_MAX_SPEED_HZ",
-            &mut max_speed_hz,
-        )?;
+        // SAFETY: `fd` is an open read-only spidev descriptor and each `SPI_IOC_RD_*`
+        // request matches the primitive output pointer type (`u32` or `u8`).
+        unsafe {
+            ioctl_ior(
+                fd,
+                dev_path,
+                SPI_IOC_RD_MODE32,
+                "SPI_IOC_RD_MODE32",
+                &mut mode32,
+            )?;
+            ioctl_ior(
+                fd,
+                dev_path,
+                SPI_IOC_RD_BITS_PER_WORD,
+                "SPI_IOC_RD_BITS_PER_WORD",
+                &mut bits_per_word,
+            )?;
+            ioctl_ior(
+                fd,
+                dev_path,
+                SPI_IOC_RD_LSB_FIRST,
+                "SPI_IOC_RD_LSB_FIRST",
+                &mut lsb_first_raw,
+            )?;
+            ioctl_ior(
+                fd,
+                dev_path,
+                SPI_IOC_RD_MAX_SPEED_HZ,
+                "SPI_IOC_RD_MAX_SPEED_HZ",
+                &mut max_speed_hz,
+            )?;
+        }
 
         Ok(SpidevConfig {
             mode32,
@@ -117,27 +104,6 @@ impl SpidevConfigProbe for LinuxSpidevProbe {
             max_speed_hz,
         })
     }
-}
-
-fn read_ioctl_value<T>(
-    fd: i32,
-    dev_path: &Path,
-    request: IoctlRequest,
-    name: &str,
-    out: &mut T,
-) -> Result<(), TransportError> {
-    // SAFETY: `fd` is an open file descriptor to `dev_path`, `request` is a
-    // strictly read-only `_IOR` spidev ioctl, and `out` points to initialized `T`.
-    let rc = unsafe { ioctl(fd, request, out as *mut T) };
-    if rc < 0 {
-        let err = std::io::Error::last_os_error();
-        return Err(TransportError::from_io(
-            dev_path,
-            format!("invoking {name}"),
-            err,
-        ));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

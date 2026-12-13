@@ -251,6 +251,15 @@ pub struct HidSysfsMetadata {
     pub report_descriptor: Option<Vec<u8>>,
 }
 
+impl HidSysfsMetadata {
+    /// Parses `HID_ID` (format `BBBB:VVVVVVVV:PPPPPPPP`) and checks whether it
+    /// matches `expected_vid` and `expected_pid`.
+    pub fn matches_vid_pid(&self, expected_vid: u16, expected_pid: u16) -> Option<bool> {
+        let (_, vid, pid) = parse_hid_id(self.hid_id.as_deref()?)?;
+        Some(vid == expected_vid && pid == expected_pid)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SpiStatisticsSnapshot {
     pub counters: BTreeMap<String, u64>,
@@ -311,7 +320,25 @@ impl SpiStatisticsDelta {
             && self.bytes == 0
             && self.bytes_tx == 0
             && self.bytes_rx == 0
+            && self.errors == 0
+            && self.timedout == 0
+            && self.non_zero_deltas.is_empty()
     }
+}
+
+/// Parses a Linux sysfs `HID_ID` string (`BBBB:VVVVVVVV:PPPPPPPP`) into `(bustype, vid, pid)`.
+pub fn parse_hid_id(raw: &str) -> Option<(u32, u16, u16)> {
+    let mut parts = raw.trim().split(':');
+    let bus_str = parts.next()?;
+    let vid_str = parts.next()?;
+    let pid_str = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let bus = u32::from_str_radix(bus_str, 16).ok()?;
+    let vid = u32::from_str_radix(vid_str, 16).ok()?;
+    let pid = u32::from_str_radix(pid_str, 16).ok()?;
+    Some((bus, u16::try_from(vid).ok()?, u16::try_from(pid).ok()?))
 }
 
 /// Parses `KEY=VALUE` lines from a Linux sysfs `uevent` file.
@@ -372,8 +399,8 @@ fn read_pci_controller_uevent(
     resolved_spi_path: &Path,
 ) -> Result<BTreeMap<String, String>, TransportError> {
     // Typical path: .../pxa2xx-spi.3/spi_master/spi0/spi-ELAN7001:00
-    // Ancestor 3 levels up is the PCI device directory (0000:00:1e.2) or pxa2xx-spi.3.
-    for ancestor in resolved_spi_path.ancestors().skip(1).take(4) {
+    // Ancestor 4 levels up is the PCI device directory (0000:00:1e.2).
+    for ancestor in resolved_spi_path.ancestors().skip(1).take(6) {
         let uevent_path = ancestor.join("uevent");
         if let Some(raw) = read_optional_trimmed(&uevent_path)? {
             let parsed = parse_uevent(&raw);
@@ -535,5 +562,23 @@ mod tests {
         assert!(!delta.is_zero_traffic());
         assert_eq!(delta.messages, 1);
         assert_eq!(delta.bytes, 3);
+
+        // Even with bytes == 0, non-byte counter changes must fail is_zero_traffic().
+        let mut before_sync = SpiStatisticsSnapshot::default();
+        before_sync.counters.insert("spi_sync".to_string(), 5);
+        let mut after_sync = SpiStatisticsSnapshot::default();
+        after_sync.counters.insert("spi_sync".to_string(), 6);
+        assert!(!before_sync.diff(&after_sync).is_zero_traffic());
+    }
+
+    #[test]
+    fn parses_hid_id_and_rejects_malformed_values() {
+        assert_eq!(
+            parse_hid_id("0018:000004F3:00003128"),
+            Some((0x18, 0x04F3, 0x3128))
+        );
+        assert_eq!(parse_hid_id("0018:04F3:3128:extra"), None);
+        assert_eq!(parse_hid_id("0018:00010000:00003128"), None);
+        assert_eq!(parse_hid_id("not_hex:04F3:3128"), None);
     }
 }

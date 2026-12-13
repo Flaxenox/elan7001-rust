@@ -8,6 +8,7 @@ pub mod diagnose;
 pub mod error;
 pub mod hid_descriptor;
 pub mod hidraw;
+mod ioctl_raw;
 pub mod spidev;
 pub mod sysfs;
 

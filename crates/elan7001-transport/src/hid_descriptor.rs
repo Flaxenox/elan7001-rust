@@ -45,6 +45,7 @@ pub struct HidReportField {
     pub collection_index: Option<usize>,
     pub collection_usage_page: Option<u16>,
     pub collection_usages: Vec<u32>,
+    pub ancestor_usage_pages: Vec<u16>,
 }
 
 /// Result of matching a Vendor-Defined Collection + Feature Report ID.
@@ -73,7 +74,9 @@ impl ParsedHidDescriptor {
         let field = self.fields.iter().find(|f| {
             f.kind == HidReportKind::Feature
                 && f.report_id == Some(report_id)
-                && (f.usage_page == usage_page || f.collection_usage_page == Some(usage_page))
+                && (f.usage_page == usage_page
+                    || f.collection_usage_page == Some(usage_page)
+                    || f.ancestor_usage_pages.contains(&usage_page))
         })?;
 
         let collection = field
@@ -194,6 +197,8 @@ pub fn parse_hid_report_descriptor(bytes: &[u8]) -> Result<ParsedHidDescriptor, 
                         _ => unreachable!(),
                     };
                     let top_col = collection_stack.last();
+                    let ancestor_usage_pages: Vec<u16> =
+                        collection_stack.iter().map(|(_, c)| c.usage_page).collect();
                     fields.push(HidReportField {
                         kind,
                         report_id: global.report_id,
@@ -211,6 +216,7 @@ pub fn parse_hid_report_descriptor(bytes: &[u8]) -> Result<ParsedHidDescriptor, 
                         collection_usages: top_col
                             .map(|(_, c)| c.usages.clone())
                             .unwrap_or_default(),
+                        ancestor_usage_pages,
                     });
                 }
                 0x0A => {
@@ -229,7 +235,12 @@ pub fn parse_hid_report_descriptor(bytes: &[u8]) -> Result<ParsedHidDescriptor, 
                     collection_stack.push((idx, col));
                 }
                 0x0C => {
-                    collection_stack.pop();
+                    if collection_stack.pop().is_none() {
+                        return Err(TransportError::ParseError {
+                            context: "HID report descriptor".to_string(),
+                            detail: format!("unmatched End Collection at byte {}", pos - 1),
+                        });
+                    }
                     local = LocalState::default();
                 }
                 _ => {
@@ -238,7 +249,13 @@ pub fn parse_hid_report_descriptor(bytes: &[u8]) -> Result<ParsedHidDescriptor, 
             },
             // Global items
             1 => match tag {
-                0x00 => global.usage_page = uval as u16,
+                0x00 => {
+                    global.usage_page =
+                        u16::try_from(uval).map_err(|_| TransportError::ParseError {
+                            context: "HID report descriptor".to_string(),
+                            detail: format!("Usage Page 0x{uval:x} exceeds 16-bit range"),
+                        })?;
+                }
                 0x01 => global.logical_min = sval,
                 0x02 => global.logical_max = sval,
                 0x07 => global.report_size = uval,
@@ -246,9 +263,12 @@ pub fn parse_hid_report_descriptor(bytes: &[u8]) -> Result<ParsedHidDescriptor, 
                 0x09 => global.report_count = uval,
                 0x0A => global_stack.push(global.clone()),
                 0x0B => {
-                    if let Some(prev) = global_stack.pop() {
-                        global = prev;
-                    }
+                    global = global_stack
+                        .pop()
+                        .ok_or_else(|| TransportError::ParseError {
+                            context: "HID report descriptor".to_string(),
+                            detail: format!("Global Pop stack underflow at byte {}", pos - 1),
+                        })?;
                 }
                 _ => {}
             },
@@ -261,6 +281,16 @@ pub fn parse_hid_report_descriptor(bytes: &[u8]) -> Result<ParsedHidDescriptor, 
             },
             _ => {}
         }
+    }
+
+    if !collection_stack.is_empty() {
+        return Err(TransportError::ParseError {
+            context: "HID report descriptor".to_string(),
+            detail: format!(
+                "{} unclosed HID collection(s) at end of descriptor",
+                collection_stack.len()
+            ),
+        });
     }
 
     Ok(ParsedHidDescriptor {
@@ -310,7 +340,7 @@ fn collection_kind_name(code: u8) -> &'static str {
 mod tests {
     use super::*;
 
-    /// Exact first 90 bytes of ASUE1301:00 04F3:3128 report descriptor captured
+    /// Exact first 88 bytes of ASUE1301:00 04F3:3128 report descriptor captured
     /// from `/sys/bus/hid/devices/0018:04F3:3128.0006/report_descriptor`.
     const X415EA_PREFIX_DESC: &[u8] = &[
         0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x85, 0x01, 0x09, 0x01, 0xa1, 0x00, 0x05, 0x09, 0x19,
@@ -356,5 +386,81 @@ mod tests {
             parse_hid_report_descriptor(&[0xFE]),
             Err(TransportError::ParseError { .. })
         ));
+        // Pop underflow.
+        assert!(matches!(
+            parse_hid_report_descriptor(&[0xB4]),
+            Err(TransportError::ParseError { .. })
+        ));
+        // End Collection underflow.
+        assert!(matches!(
+            parse_hid_report_descriptor(&[0xC0]),
+            Err(TransportError::ParseError { .. })
+        ));
+        // Unclosed Collection.
+        assert!(matches!(
+            parse_hid_report_descriptor(&[0xA1, 0x01]),
+            Err(TransportError::ParseError { .. })
+        ));
+        // 4-byte UsagePage exceeding 16 bits.
+        assert!(matches!(
+            parse_hid_report_descriptor(&[0x07, 0x00, 0x00, 0x01, 0x00]),
+            Err(TransportError::ParseError { .. })
+        ));
+    }
+
+    #[test]
+    fn handles_push_pop_nested_collections_and_long_items() {
+        // UsagePage(0xFF00), Usage(0x01), Collection(App),
+        //   Push, UsagePage(0x0001), ReportSize(16), ReportCount(2), LogicalMin(-127),
+        //     Collection(Logical), ReportId(0x0E), Feature(0x02), EndCollection,
+        //   Pop,
+        //   LongItem(len=2, tag=0x01, data=0xAA,0xBB),
+        //   ReportId(0x0F), Input(0x02) -> should see restored UsagePage=0xFF00, size=0, count=0
+        // EndCollection
+        let bytes = [
+            0x06, 0x00, 0xff, // Usage Page 0xFF00
+            0x09, 0x01, // Usage 0x01
+            0xa1, 0x01, // Collection (Application)
+            0xa4, // Push
+            0x05, 0x01, // Usage Page 0x0001
+            0x75, 0x10, // Report Size 16
+            0x95, 0x02, // Report Count 2
+            0x15, 0x81, // Logical Min -127
+            0xa1, 0x02, // Collection (Logical)
+            0x85, 0x0e, // Report ID 0x0E
+            0xb1, 0x02, // Feature
+            0xc0, // End Collection (Logical)
+            0xb4, // Pop
+            0xfe, 0x02, 0x01, 0xaa, 0xbb, // Long item (skipped)
+            0x85, 0x0f, // Report ID 0x0F
+            0x81, 0x02, // Input
+            0xc0, // End Collection (Application)
+        ];
+
+        let parsed = parse_hid_report_descriptor(&bytes).expect("valid descriptor");
+        assert_eq!(parsed.collections.len(), 2);
+        assert_eq!(parsed.collections[0].depth, 0);
+        assert_eq!(parsed.collections[1].depth, 1);
+        assert_eq!(parsed.collections[1].kind_name, "Logical");
+
+        assert_eq!(parsed.fields.len(), 2);
+        let feat = &parsed.fields[0];
+        assert_eq!(feat.kind, HidReportKind::Feature);
+        assert_eq!(feat.usage_page, 0x0001);
+        assert_eq!(feat.logical_min, -127);
+        assert_eq!(feat.report_size, 16);
+        assert_eq!(feat.report_count, 2);
+        assert_eq!(feat.ancestor_usage_pages, vec![0xFF00, 0x0001]);
+
+        // Ancestor UsagePage 0xFF00 still matches the nested Feature Report 0x0E
+        let vendor_match = parsed.find_vendor_feature_report(0xFF00, 0x0E).unwrap();
+        assert_eq!(vendor_match.collection.kind_name, "Logical");
+
+        let inp = &parsed.fields[1];
+        assert_eq!(inp.kind, HidReportKind::Input);
+        assert_eq!(inp.usage_page, 0xFF00);
+        assert_eq!(inp.report_size, 0);
+        assert_eq!(inp.report_count, 0);
+        assert_eq!(inp.report_id, Some(0x0F));
     }
 }

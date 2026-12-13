@@ -8,10 +8,10 @@ use std::fmt::Write as _;
 use std::process::ExitCode;
 
 use elan7001_protocol::{
-    VerificationLevel, EXPECTED_ACPI_HID, EXPECTED_HIDRAW_DEV_NODE, EXPECTED_HID_DEVICE_NAME,
-    EXPECTED_SPIDEV_DEV_NODE, EXPECTED_SPI_DEVICE_NAME, EXPECTED_TOUCHPAD_PID,
-    EXPECTED_TOUCHPAD_VID, SOURCE_HID_RESET_REPORT_COUNT, SOURCE_HID_RESET_REPORT_ID,
-    SOURCE_MIN_HV_SPIDEV_BUFSIZ, SOURCE_VENDOR_USAGE_PAGE,
+    VerificationLevel, EXPECTED_ACPI_HID, EXPECTED_HIDRAW_DEV_NODE, EXPECTED_SPIDEV_DEV_NODE,
+    EXPECTED_SPI_DEVICE_NAME, EXPECTED_TOUCHPAD_PID, EXPECTED_TOUCHPAD_VID,
+    SOURCE_HID_RESET_REPORT_COUNT, SOURCE_HID_RESET_REPORT_ID, SOURCE_MIN_HV_SPIDEV_BUFSIZ,
+    SOURCE_VENDOR_USAGE_PAGE,
 };
 use elan7001_transport::{
     run_stage1a_diagnose, LinuxHidrawProbe, LinuxSpidevProbe, Stage1aReport, Stage1aTargets,
@@ -122,15 +122,21 @@ fn format_stage1a_report(report: &Stage1aReport) -> String {
                 );
             }
             if let Some(acpi) = &meta.acpi {
+                let hid_matches = acpi.hid.as_deref() == Some(EXPECTED_ACPI_HID);
+                let node_matches =
+                    acpi.physical_node_name.as_deref() == Some(EXPECTED_SPI_DEVICE_NAME);
                 let _ = writeln!(
                     out,
-                    "  [{}] ACPI {EXPECTED_ACPI_HID}:00: path={}, status={}, physical_node={}",
+                    "  [{}] ACPI {EXPECTED_ACPI_HID}:00: hid={} (expected_match={}), path={}, status={}, physical_node={} (expected_match={})",
                     VerificationLevel::HardwareConfirmed,
+                    acpi.hid.as_deref().unwrap_or("<none>"),
+                    hid_matches,
                     acpi.acpi_path.as_deref().unwrap_or("<none>"),
                     acpi.status
                         .map(|s| s.to_string())
                         .unwrap_or_else(|| "<none>".to_string()),
                     acpi.physical_node_name.as_deref().unwrap_or("<none>"),
+                    node_matches,
                 );
             }
             match meta.spidev_bufsiz {
@@ -239,14 +245,34 @@ fn format_stage1a_report(report: &Stage1aReport) -> String {
                 meta.hid_id.as_deref().unwrap_or("<none>"),
                 meta.hid_name.as_deref().unwrap_or("<none>")
             );
-            if meta.resolved_hid_name == EXPECTED_HID_DEVICE_NAME {
-                let _ = writeln!(
-                    out,
-                    "  [{}] Matches expected touchpad VID:PID {:04X}:{:04X}",
-                    VerificationLevel::HardwareConfirmed,
-                    EXPECTED_TOUCHPAD_VID,
-                    EXPECTED_TOUCHPAD_PID
-                );
+            match meta.matches_vid_pid(EXPECTED_TOUCHPAD_VID, EXPECTED_TOUCHPAD_PID) {
+                Some(true) => {
+                    let _ = writeln!(
+                        out,
+                        "  [{}] HID_ID confirms expected touchpad VID:PID {:04X}:{:04X}",
+                        VerificationLevel::HardwareConfirmed,
+                        EXPECTED_TOUCHPAD_VID,
+                        EXPECTED_TOUCHPAD_PID
+                    );
+                }
+                Some(false) => {
+                    let _ = writeln!(
+                        out,
+                        "  [{}] HID_ID mismatch: '{}' does not match expected {:04X}:{:04X}",
+                        VerificationLevel::HardwareConfirmed,
+                        meta.hid_id.as_deref().unwrap_or("<none>"),
+                        EXPECTED_TOUCHPAD_VID,
+                        EXPECTED_TOUCHPAD_PID
+                    );
+                }
+                None => {
+                    let _ = writeln!(
+                        out,
+                        "  [{}] Unable to verify touchpad VID:PID from sysfs HID_ID ({})",
+                        VerificationLevel::Unknown,
+                        meta.hid_id.as_deref().unwrap_or("<missing>")
+                    );
+                }
             }
         }
         Err(err) => {
