@@ -20,11 +20,18 @@ pub use hid_descriptor::{
     parse_hid_report_descriptor, HidCollectionInfo, HidReportField, HidReportKind,
     ParsedHidDescriptor, VendorFeatureMatch,
 };
-pub use hidraw::{HidrawDeviceDetails, HidrawProbe, LinuxHidrawProbe};
-pub use probe::{run_stage1b_info_probe, InfoDeltaVerification, Stage1bInfoReport};
+pub use hidraw::{
+    hidiocsfeature, HidResetClient, HidrawDeviceDetails, HidrawProbe, LinuxHidResetClient,
+    LinuxHidrawProbe,
+};
+pub use probe::{
+    run_stage1b_info_probe, run_stage1b_register_reads, InfoDeltaVerification, Stage1bInfoReport,
+    Stage1bRegisterDumpReport,
+};
 pub use spidev::{
-    spi_ioc_message, validate_stage1b_info_tx, InfoTransferResult, LinuxSpiInfoProbe,
-    LinuxSpidevProbe, SpiInfoProbe, SpiIocTransfer, SpidevConfig, SpidevConfigProbe,
+    spi_ioc_message, validate_readonly_reg_tx, validate_stage1b_info_tx, InfoTransferResult,
+    LinuxSpiInfoProbe, LinuxSpiTransport, LinuxSpidevProbe, SpiInfoProbe, SpiIocTransfer,
+    SpiTransferOptions, SpiTransport, SpidevConfig, SpidevConfigProbe,
 };
 pub use sysfs::{
     AcpiDeviceMetadata, HidSysfsMetadata, SpiStatisticsDelta, SpiStatisticsSnapshot,

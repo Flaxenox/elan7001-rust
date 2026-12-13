@@ -52,18 +52,15 @@ Implemented in `elan7001-transport` (`sysfs`, `spidev`, `hidraw`, `hid_descripto
 
 Stage 1A hardware-confirmed `SPI mode 0`, `8 bits/word`, `MSB-first`, `12,000,000 Hz`, and `spidev.bufsiz = 4096`. Because every Stage 1B command uses at most `3` bytes (`<= 4096` with >1300x headroom), Stage 1B requires **no** `spidev.bufsiz` change and **no** chunk splitting.
 
-### Observed Stage 1B Phase 1 & Phase 2 Results (Hardware-Confirmed)
-- **`0x03` SPI Status (`probe-status`):** Returned **`0x41`** (`0b0100_0001`, decimal `65`); `+1` message, `+2` transfers (`+3` bytes: `+2` TX, `+1` RX), `0` errors, `0` timeouts. Confirms live SPI communication at `12 MHz` Mode `0` with Bit 2 (`0x04`, image/line ready) clear; Bit 0 (`0x01`) and Bit 6 (`0x40`) remain hypotheses.
-- **`0x08` Raw Height (`probe-height`):** Returned **`0x4F`** (decimal `79`); `+1` message, `+2` transfers (`+3` bytes: `+2` TX, `+1` RX), `0` errors, `0` timeouts. Source-code-derived interpretation (`elanspi.c:963`): `raw + 1 = 80` (not independently confirmed).
-- **`0x09` Raw Width (`probe-width`):** Returned **`0x4F`** (decimal `79`); `+1` message, `+2` transfers (`+3` bytes: `+2` TX, `+1` RX), `0` errors, `0` timeouts. Source-code-derived interpretation (`elanspi.c:971`): `raw + 1 = 80` (combined with `0x08`: source-derived **`80 × 80`** geometry, not independently confirmed).
+### Observed Stage 1B Complete Results (Hardware-Confirmed)
+- **`0x03` SPI Status (`probe-status`):** Returned **`0x41`** (`0b0100_0001`, decimal `65`); `+1` message, `+2` transfers (`+3` bytes: `+2` TX, `+1` RX), `0` errors, `0` timeouts. Bit 2 (`0x04`, image/line ready) is clear; Bit 0 (`0x01`) and Bit 6 (`0x40`) remain hypotheses.
+- **`0x08` Raw Height (`probe-height`):** Returned **`0x4F`** (decimal `79`); `+1` message, `+2` transfers (`+3` bytes: `+2` TX, `+1` RX), `0` errors, `0` timeouts. Source-derived interpretation: `raw + 1 = 80`.
+- **`0x09` Raw Width (`probe-width`):** Returned **`0x4F`** (decimal `79`); `+1` message, `+2` transfers (`+3` bytes: `+2` TX, `+1` RX), `0` errors, `0` timeouts. Source-derived interpretation: `raw + 1 = 80` (`80 × 80`).
+- **`0x0A` Raw IC Version (`probe-version`):** Returned **`0x21`** (`0b0010_0001`); `+1` message, `+2` transfers (`+3` bytes: `+2` TX, `+1` RX), `0` errors, `0` timeouts. Source-derived interpretation: `(0x21 & 0x70) >> 4 = 2` (`eFSA80SC`, `sensor_id = 0x0E`, `is_otp_model = false`, HV 2-page calibration).
 
-### Current Implementation Status: Phase 2 (`probe-version` Next, Not Executed)
-- **Implemented (Independently Selectable, Single-Command Execution Only):**
-  - `elan7001-cli probe-status` (`0x03` only)
-  - `elan7001-cli probe-height` (`0x08` only)
-  - `elan7001-cli probe-width` (`0x09` only)
-  - `elan7001-cli probe-version` (`0x0A` only)
-- **Disabled:** Register reads (`reg | 0x40`), `0x07` page-select writes, `0x31` software resets, `0x04` calibration, `0x01`/`0x10` capture, `reg | 0x80` register writes, and `HIDIOCSFEATURE` remain absent/disabled.
+### Read-Only Register Probing & Gated Capture Readiness (Next Hardware Steps)
+- **Read-only (`probe-reg <hex>` / `dump-regs`):** Uses `reg | 0x40` (`0x00..=0x3F`, 1 TX + 1 RX, no writes) — safe to execute next before any state changes.
+- **State-changing operations (`capture-raw`, `enroll`, `verify`):** Require explicit `--confirm-hardware-write` (and `--allow-hid-reset` when resetting `/dev/hidraw5`) plus `spidev.bufsiz >= 16640` (`options spidev bufsiz=32768`), keeping all read-only `diagnose`/`probe-*` commands isolated from writes.
 - **Safety Guarantees:**
   - `tx[0]` is allowlist-checked (`0x03 | 0x08 | 0x09 | 0x0A` with `tx[1] == 0xFF`); any other opcode fails with `SafetyCheckFailed`.
   - Uses a single `SPI_IOC_MESSAGE(2)` ioctl per command (`xfer[0]` TX `[cmd, 0xFF]` with `cs_change = 0`, `xfer[1]` RX `1` byte with `cs_change = 0`).

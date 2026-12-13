@@ -1,15 +1,22 @@
 //! CLI entry point for `elan7001-rust`.
 //!
-//! Stage 1A implements zero-traffic `diagnose`. Stage 1B Phases 1 & 2 implement
-//! independently selectable read-only info probes (`probe-status`,
-//! `probe-height`, `probe-width`, `probe-version`).
+//! Preserves zero-traffic `diagnose` and read-only Stage 1B probes (`probe-*`,
+//! `dump-regs`) cleanly isolated from `--confirm-hardware-write`-gated capture
+//! and enrollment operations, plus pure-offline PGM/template subcommands.
 
 #![forbid(unsafe_code)]
+
+mod commands;
 
 use std::fmt::Write as _;
 use std::process::ExitCode;
 use std::time::Duration;
 
+use commands::{
+    extended_usage_text, parse_extended_args, run_capture_raw, run_delete_template, run_enroll_hw,
+    run_list_templates, run_offline_enroll_pgm, run_offline_inspect_pgm, run_offline_verify_pgm,
+    run_readonly_reg_command, run_verify_hw, CaptureRawOptions, ExtendedCommand,
+};
 use elan7001_protocol::{
     decode_source_dimension_plus_one, decode_source_ic_version_nibble, Stage1bReadCommand,
     VerificationLevel, EXPECTED_ACPI_HID, EXPECTED_HIDRAW_DEV_NODE, EXPECTED_SPIDEV_DEV_NODE,
@@ -24,8 +31,8 @@ use elan7001_transport::{
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match parse_args(&args) {
-        Ok(CliCommand::Diagnose) => {
+    match parse_extended_args(&args) {
+        Ok(ExtendedCommand::Diagnose) => {
             let report = run_stage1a_diagnose(
                 &SysfsRoot::default(),
                 &Stage1aTargets::default(),
@@ -35,7 +42,7 @@ fn main() -> ExitCode {
             print!("{}", format_stage1a_report(&report));
             ExitCode::SUCCESS
         }
-        Ok(CliCommand::Probe(cmd)) => match run_stage1b_info_probe(
+        Ok(ExtendedCommand::Probe(cmd)) => match run_stage1b_info_probe(
             &SysfsRoot::default(),
             &Stage1aTargets::default(),
             &LinuxSpiInfoProbe,
@@ -55,54 +62,95 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        Ok(CliCommand::Help) => {
-            println!("{}", usage_text());
+        Ok(ExtendedCommand::ProbeReg { reg }) => run_readonly_reg_command(&[reg]),
+        Ok(ExtendedCommand::DumpRegs) => {
+            let regs: Vec<u8> = (0x00u8..=0x3Fu8).collect();
+            run_readonly_reg_command(&regs)
+        }
+        Ok(ExtendedCommand::CaptureRaw {
+            out_pgm,
+            raw_out,
+            confirm_write,
+            allow_hid_reset,
+            allow_split_cs,
+            single_frame,
+            timeout_ms,
+            no_smooth,
+        }) => run_capture_raw(&CaptureRawOptions {
+            out_pgm: &out_pgm,
+            raw_out: raw_out.as_deref(),
+            confirm_write,
+            allow_hid_reset,
+            allow_split_cs,
+            single_frame,
+            timeout_ms,
+            no_smooth,
+        }),
+        Ok(ExtendedCommand::EnrollHw {
+            user,
+            finger,
+            samples,
+            store_dir,
+            confirm_write,
+            allow_hid_reset,
+            allow_split_cs,
+        }) => run_enroll_hw(
+            &user,
+            &finger,
+            samples,
+            store_dir.as_deref(),
+            confirm_write,
+            allow_hid_reset,
+            allow_split_cs,
+        ),
+        Ok(ExtendedCommand::VerifyHw {
+            user,
+            finger,
+            store_dir,
+            confirm_write,
+            allow_hid_reset,
+            allow_split_cs,
+            min_inliers,
+        }) => run_verify_hw(
+            &user,
+            &finger,
+            store_dir.as_deref(),
+            confirm_write,
+            allow_hid_reset,
+            allow_split_cs,
+            min_inliers,
+        ),
+        Ok(ExtendedCommand::InspectPgm { path }) => run_offline_inspect_pgm(&path),
+        Ok(ExtendedCommand::EnrollPgm {
+            user,
+            finger,
+            store_dir,
+            files,
+        }) => run_offline_enroll_pgm(&user, &finger, store_dir.as_deref(), &files),
+        Ok(ExtendedCommand::VerifyPgm {
+            user,
+            finger,
+            store_dir,
+            probe,
+            min_inliers,
+        }) => run_offline_verify_pgm(&user, &finger, store_dir.as_deref(), &probe, min_inliers),
+        Ok(ExtendedCommand::ListTemplates { user, store_dir }) => {
+            run_list_templates(user.as_deref(), store_dir.as_deref())
+        }
+        Ok(ExtendedCommand::DeleteTemplate {
+            user,
+            finger,
+            store_dir,
+        }) => run_delete_template(&user, &finger, store_dir.as_deref()),
+        Ok(ExtendedCommand::Help) => {
+            println!("{}", extended_usage_text());
             ExitCode::SUCCESS
         }
         Err(msg) => {
-            eprintln!("error: {msg}\n\n{}", usage_text());
+            eprintln!("error: {msg}\n\n{}", extended_usage_text());
             ExitCode::from(2)
         }
     }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum CliCommand {
-    Diagnose,
-    Probe(Stage1bReadCommand),
-    Help,
-}
-
-fn parse_args(args: &[String]) -> Result<CliCommand, String> {
-    match args {
-        [] => Err("missing subcommand".to_string()),
-        [arg] if arg == "diagnose" => Ok(CliCommand::Diagnose),
-        [arg] if arg == "probe-status" => Ok(CliCommand::Probe(Stage1bReadCommand::ReadSpiStatus)),
-        [arg] if arg == "probe-height" => Ok(CliCommand::Probe(Stage1bReadCommand::ReadRawHeight)),
-        [arg] if arg == "probe-width" => Ok(CliCommand::Probe(Stage1bReadCommand::ReadRawWidth)),
-        [arg] if arg == "probe-version" => {
-            Ok(CliCommand::Probe(Stage1bReadCommand::ReadRawVersion))
-        }
-        [arg] if arg == "--help" || arg == "-h" || arg == "help" => Ok(CliCommand::Help),
-        [other, ..] => Err(format!("unknown or unsupported argument '{other}'")),
-    }
-}
-
-fn usage_text() -> &'static str {
-    "elan7001-cli (Stage 1A / Stage 1B Phases 1 & 2)\n\n\
-     USAGE:\n    \
-       elan7001-cli diagnose\n    \
-       elan7001-cli probe-status\n    \
-       elan7001-cli probe-height\n    \
-       elan7001-cli probe-width\n    \
-       elan7001-cli probe-version\n    \
-       elan7001-cli --help\n\n\
-     SUBCOMMANDS:\n    \
-       diagnose       Zero-traffic sysfs, spidev, and hidraw inspection (Stage 1A)\n    \
-       probe-status   Single 0x03 SPI status query via SPI_IOC_MESSAGE(2)\n    \
-       probe-height   Single 0x08 raw height query via SPI_IOC_MESSAGE(2)\n    \
-       probe-width    Single 0x09 raw width query via SPI_IOC_MESSAGE(2)\n    \
-       probe-version  Single 0x0A raw IC version query via SPI_IOC_MESSAGE(2)"
 }
 
 fn format_stage1a_report(report: &Stage1aReport) -> String {
@@ -664,28 +712,31 @@ mod tests {
     #[test]
     fn parses_valid_and_invalid_cli_args() {
         assert_eq!(
-            parse_args(&["diagnose".to_string()]),
-            Ok(CliCommand::Diagnose)
+            parse_extended_args(&["diagnose".to_string()]),
+            Ok(ExtendedCommand::Diagnose)
         );
         assert_eq!(
-            parse_args(&["probe-status".to_string()]),
-            Ok(CliCommand::Probe(Stage1bReadCommand::ReadSpiStatus))
+            parse_extended_args(&["probe-status".to_string()]),
+            Ok(ExtendedCommand::Probe(Stage1bReadCommand::ReadSpiStatus))
         );
         assert_eq!(
-            parse_args(&["probe-height".to_string()]),
-            Ok(CliCommand::Probe(Stage1bReadCommand::ReadRawHeight))
+            parse_extended_args(&["probe-height".to_string()]),
+            Ok(ExtendedCommand::Probe(Stage1bReadCommand::ReadRawHeight))
         );
         assert_eq!(
-            parse_args(&["probe-width".to_string()]),
-            Ok(CliCommand::Probe(Stage1bReadCommand::ReadRawWidth))
+            parse_extended_args(&["probe-width".to_string()]),
+            Ok(ExtendedCommand::Probe(Stage1bReadCommand::ReadRawWidth))
         );
         assert_eq!(
-            parse_args(&["probe-version".to_string()]),
-            Ok(CliCommand::Probe(Stage1bReadCommand::ReadRawVersion))
+            parse_extended_args(&["probe-version".to_string()]),
+            Ok(ExtendedCommand::Probe(Stage1bReadCommand::ReadRawVersion))
         );
-        assert_eq!(parse_args(&["--help".to_string()]), Ok(CliCommand::Help));
-        assert!(parse_args(&[]).is_err());
-        assert!(parse_args(&["probe".to_string()]).is_err());
+        assert_eq!(
+            parse_extended_args(&["--help".to_string()]),
+            Ok(ExtendedCommand::Help)
+        );
+        assert!(parse_extended_args(&[]).is_err());
+        assert!(parse_extended_args(&["probe".to_string()]).is_err());
     }
 
     #[test]

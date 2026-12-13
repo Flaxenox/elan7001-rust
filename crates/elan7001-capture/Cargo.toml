@@ -8,3 +8,5 @@ rust-version.workspace = true
 description = "Image acquisition, calibration, and background correction for ELAN7001"
 
 [dependencies]
+elan7001-protocol = { path = "../elan7001-protocol" }
+elan7001-transport = { path = "../elan7001-transport" }

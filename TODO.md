@@ -23,19 +23,21 @@
 - [x] **Phase 2 (In Progress — `probe-height` & `probe-width` Verified, `probe-version` Next):** Implemented independently selectable `0x08` (`probe-height`), `0x09` (`probe-width`), and `0x0A` (`probe-version`) probes (no automatic batch execution; `reg | 0x40`, resets, calibration, page select, capture, and HID writes remain disabled).
 - [x] Run user-authorized `probe-height` (`0x08`): observed raw `0x4F` (`79`, source-derived `raw + 1 = 80`), `+1` message, `+2` transfers, `+3` bytes, `0` errors, `0` timeouts.
 - [x] Run user-authorized `probe-width` (`0x09`): observed raw `0x4F` (`79`, source-derived `raw + 1 = 80`), `+1` message, `+2` transfers, `+3` bytes, `0` errors, `0` timeouts (source-derived `80 × 80` geometry).
-- [ ] Run user-authorized `probe-version` (`0x0A`) and record raw byte in `docs/PROTOCOL.md`.
+- [x] Run user-authorized `probe-version` (`0x0A`): observed raw `0x21` (`(0x21 & 0x70) >> 4 = 2` → `eFSA80SC`, `sensor_id = 0x0E`, `is_otp_model = false`).
 - [ ] Inspect ACPI DSDT `_CRS` for `\_SB_.PC00.SPI0.FPRT` (read-only) to check for any GPIO resources.
-- [ ] **Phase 3 (Gated on Phase 2 results):** Enable read-only `0x00..=0x3F` register dump (`reg | 0x40`) with NO register writes, NO `0x31` swreset, and NO HID reset.
-- [ ] Update `docs/PROTOCOL.md`, `docs/HARDWARE.md`, `KNOWN_ISSUES.md`, and `CHANGELOG.md` with observed diagnostic outputs.
+- [x] **Phase 3 Software Ready (Awaiting Live Execution):** Implemented read-only `probe-reg` & `dump-regs` (`reg | 0x40`, NO writes, NO resets, NO page select).
+- [ ] Run user-authorized `sudo cargo run --release -p elan7001-cli -- dump-regs` to record initial active-page `0x00..=0x3F` register baseline.
+- [x] Update `docs/PROTOCOL.md`, `KNOWN_ISSUES.md`, `CHANGELOG.md`, `README.md`, and `docs/DESKTOP_INTEGRATION.md` with `0x0A` (`0x21`) findings and full `eFSA80SC` protocol documentation.
 
-## Phase 2: Controlled Reset & Calibration Verification
-- [ ] Verify whether `spidev.bufsiz` must be raised (`>= 32768`) before attempting any `0x10` frame read.
-- [ ] Verify software reset (`0x31`) and (only if needed) HID reset (`0x0E` feature report) while monitoring touchpad functionality (`hid-multitouch`).
-- [ ] Verify HV calibration register sequence (`Page 0` / `Page 1` / `GDAC` search) without the `line_ptr` union bug.
-- [ ] Capture raw background and finger test frames and verify sensor dimensions & orientation (`ELANSPI_90LEFT_ROTATE` vs others).
+## Phase 2: Controlled Reset, Calibration & Live Capture Verification
+- [x] Implement `spidev.bufsiz >= 16640` preflight enforcement (`BufferTooSmall`) + opt-in split-CS testing flag in `elan7001-transport`.
+- [x] Implement `--confirm-hardware-write`-gated `capture-raw`, `0x31` SW reset, optional `--allow-hid-reset` (`0x0E`), 2-page HV calibration (`HV_PAGE0_TABLE`, `HV_PAGE1_TABLE`, alias-free `GdacSearchState`), and `P5` PGM export.
+- [ ] Raise live `spidev.bufsiz` (`options spidev bufsiz=32768`) on ASUS VivoBook X415EA and run gated `capture-raw` (testing without HID reset first, then with `--allow-hid-reset` if needed while monitoring touchpad `04F3:3128`).
+- [ ] Inspect first real hardware `80×80` PGM captures to verify raw `0xFF` padding vs. fixed-stride layout and physical rotation (`Rotate90Left`).
 
-## Phase 3: Independent Acquisition & Matching Pipeline
-- [ ] Implement `elan7001-capture` (background subtraction, quantile contrast normalization, Gaussian denoising, finger-presence detection).
-- [ ] Evaluate press-mode vs. swipe-mode capture on actual X415EA sensor captures.
-- [ ] Design & benchmark `elan7001-matcher` (e.g., keypoint/ridge or SIFT-like/ORB/minutiae matcher in pure Rust or well-isolated FFI) with reproducible false-accept / false-reject test corpus.
-- [ ] Build reproducible unit/integration tests with mocked SPI traces and recorded synthetic/anonymized test fixtures (never commit real biometric prints to git).
+## Phase 3: Acquisition, Matching & Desktop Integration
+- [x] Implement `elan7001-capture` (background subtraction, finger-presence detection, quantile contrast normalization, 7-tap Gaussian smoothing, `P5` PGM export, stateful simulator tests).
+- [x] Implement `elan7001-matcher` (quality assessment, local Z-score normalization, `3×3 × 8` oriented gradient keypoints, multi-sample `EnrollmentTemplate`, mutual-NN + 2D rigid RANSAC, `0700`/`0600` XDG `TemplateStore`, synthetic + CLI E2E tests).
+- [x] Research and document GNOME/Linux PAM & D-Bus integration (`docs/DESKTOP_INTEGRATION.md`).
+- [ ] Validate live press-mode capture reliability and tune `QualityConfig` / `MatcherConfig` on real X415EA skin samples (measuring FAR/FRR across fingers and dry/wet presses).
+- [ ] Implement standalone `pam_elan7001.so` / root daemon after real-finger matching is proven reliable.

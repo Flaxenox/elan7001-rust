@@ -1,9 +1,12 @@
 # elan7001-rust
 
-Independent userspace Linux fingerprint driver in **Rust** for the **ELAN7001** SPI fingerprint sensor (targeted on the **ASUS VivoBook X415EA**), without depending on `libfprint` or `fprintd`.
+Independent userspace Linux fingerprint driver in **Rust** for the **ELAN7001** (`eFSA80SC`) SPI fingerprint sensor (targeted on the **ASUS VivoBook X415EA**), without depending on `libfprint` or `fprintd`.
 
-> **Development Status:** **Phase 1B (Phase 2 Active) — `0x03` (`0x41`), `0x08` (`0x4F`), `0x09` (`0x4F`) Verified; `probe-version` (`0x0A`) Next**  
-> Stage 1A zero-traffic diagnostics, Stage 1B Phase 1 (`0x03` → `0x41`), and Stage 1B Phase 2 geometry (`0x08` → `0x4F`, `0x09` → `0x4F`, source-derived **`80 × 80`** geometry — not yet independently confirmed) succeeded on the target ASUS VivoBook X415EA with exact `+1` message, `+2` transfers, `+3` bytes per probe, `0` errors, `0` timeouts. Next gated command: `probe-version` (`0x0A`). Register reads, resets, calibration, capture, and HID writes remain unexecuted/disabled.
+> **Development Status:** **Stage 1B Identity Confirmed (`eFSA80SC`); Full Offline Capture, Matcher & CLI Software Pipeline Implemented (`42` tests passing); Live Register Dump & Gated Capture Pending User Authorization**
+>
+> Live hardware diagnostics (`diagnose`, `probe-status` `0x03=0x41`, `probe-height` `0x08=0x4F`, `probe-width` `0x09=0x4F`, `probe-version` `0x0A=0x21`) succeeded on the target ASUS VivoBook X415EA with exact SPI statistics deltas and zero errors/timeouts, identifying `eFSA80SC` (`80×80`, `ic_version=2`, `sensor_id=0x0E`, `is_otp_model=false`).
+>
+> **Important Safety Notice:** Reset (`0x31`), HID reset (`0x0E`), calibration, register writes (`reg | 0x80`), and image capture (`0x01`/`0x10`) have **NOT** been executed against live hardware yet and are strictly gated behind `--confirm-hardware-write` (and `--allow-hid-reset`). All read-only diagnostic commands remain isolated from state-changing paths.
 
 ---
 
@@ -16,98 +19,85 @@ Independent userspace Linux fingerprint driver in **Rust** for the **ELAN7001** 
 | Fingerprint ACPI ID | `ELAN7001` (`\_SB_.PC00.SPI0.FPRT`, status `15`) |
 | SPI Controller | Intel LPSS `pxa2xx-spi.3` (`0000:00:1e.2`, PCI `8086:A0AA`, subsys `1043:17D2`) |
 | SPI Device | `spi-ELAN7001:00` (`MODALIAS=acpi:ELAN7001:`) |
-| Kernel Driver / Node | `spidev` → `/dev/spidev0.0` |
-| Touchpad (Companion HID) | `ASUE1301:00 04F3:3128` (`0018:04F3:3128.0006`, `hid-multitouch`) |
+| Kernel Driver / Node | `spidev` → `/dev/spidev0.0` (Mode `0`, `8`-bit, MSB-first, `12 MHz`, `bufsiz=4096`) |
+| Touchpad (Companion HID) | `ASUE1301:00 04F3:3128` (`0018:04F3:3128.0006`, `hid-multitouch`, `/dev/hidraw5`) |
+| Confirmed Sensor Responses | `0x03=0x41`, `0x08=0x4F` (`80`), `0x09=0x4F` (`80`), `0x0A=0x21` (`ic_version=2` → `eFSA80SC`) |
 | OS / Kernel | Ubuntu Linux (`7.3.0-15-generic`) |
 
-See [docs/HARDWARE.md](docs/HARDWARE.md) for full sysfs, HID descriptor, and SPI statistics observations.
+See [docs/HARDWARE.md](docs/HARDWARE.md) and [docs/PROTOCOL.md](docs/PROTOCOL.md) for complete verified details.
 
 ---
 
-## Project Goals
+## Implemented Architecture
 
-1. **Pure Userspace Rust Implementation:** Communicate directly via Linux `spidev` (`/dev/spidevN.M`) and `hidraw` (only if hardware reset is verified necessary, without interfering with `hid-multitouch` touchpad input).
-2. **No `libfprint` / `fprintd` Dependency:** Independent library + CLI/daemon architecture.
-3. **Strict Modularity:**
-   - `elan7001-transport`: Safe wrappers around Linux `spidev` & `hidraw` ioctls, sysfs discovery, and `bufsiz` checks.
-   - `elan7001-protocol`: Typed, verified ELAN SPI register/command codecs, state machines, and sensor tables.
-   - `elan7001-capture`: Background subtraction, calibration, finger presence detection, frame normalization/denoising.
-   - `elan7001-matcher`: Independent fingerprint feature extraction / matching (evaluated for small press/swipe sensor geometry).
-   - `elan7001-cli`: Safe read-only diagnostic tools, capture inspection, and enrollment/verification CLI.
-4. **Evidence-First Engineering:** Research first, verify with read-only diagnostics second, implement protocol commands third. Never transmit arbitrary or unverified SPI commands.
+1. **`elan7001-protocol`** (`#![forbid(unsafe_code)]`):
+   - `Stage1bReadCommand` (`0x03`, `0x08`, `0x09`, `0x0A`), `ReadRegisterCommand` (`0x00..=0x3F` → `reg | 0x40`).
+   - Full `eFSA80SC` (`0x0E`) command codecs, verified `HV_PAGE0_TABLE` (`59` entries) and `HV_PAGE1_TABLE` (`64` entries), `GdacSearchState` 10-bit binary search (avoiding `libfprint`'s C union bug), and `decode_hv_frame` (`16,640`-byte `0xFF`-stripping + fixed-stride alternative) to `80×80` `u16` frames.
+2. **`elan7001-transport`**:
+   - Zero-traffic Stage 1A `sysfs`, `SPI_IOC_RD_*`, `HIDIOCG*`, and pure-Rust HID descriptor parser.
+   - Read-only Stage 1B single-command info probes and `run_stage1b_register_reads`.
+   - `SpiTransport` / `LinuxSpiTransport` (`SPI_IOC_MESSAGE` single-CS transfers enforcing `spidev.bufsiz >= 16640`, explicit `BufferTooSmall` errors with remediation instructions, and opt-in `allow_split_cs_fallback`) and `HidResetClient` / `LinuxHidResetClient` (`HIDIOCSFEATURE(5)` validated against `04F3:3128`).
+3. **`elan7001-capture`** (`#![forbid(unsafe_code)]`):
+   - `CaptureSession` orchestration (`initialize_and_calibrate`, `capture_raw_frame`, `capture_and_process_frame`).
+   - Background pedestal subtraction (`correct_with_bg`), finger-presence classifier (`classify_finger_presence`), rotation (`Rotate90Left` etc.), quantile contrast normalization (`0%/30%/65%/100%`), 7-tap separable Gaussian smoothing, and `P5` PGM read/write.
+4. **`elan7001-matcher`** (`#![forbid(unsafe_code)]`):
+   - Image quality evaluation (`QualityReport`), local Z-score ridge normalization (`local_ridge_normalize`).
+   - Rotation-aligned `3×3 × 8` (`72`-dim) local gradient descriptors around Shi-Tomasi ridge keypoints with parabolic orientation interpolation (`extract_sample`).
+   - Multi-sample `EnrollmentTemplate`, mutual-nearest-neighbor + 2D rigid RANSAC geometric verification (`verify_probe`), and restrictive-permission (`0700`/`0600`) XDG `TemplateStore`.
+5. **`elan7001-cli`** (`#![forbid(unsafe_code)]`):
+   - Read-only diagnostics (`diagnose`, `probe-status`, `probe-height`, `probe-width`, `probe-version`, `probe-reg`, `dump-regs`).
+   - Gated hardware commands requiring `--confirm-hardware-write` (`capture-raw`, `enroll`, `verify`).
+   - Pure offline biometric/PGM commands (`inspect-pgm`, `enroll-pgm`, `verify-pgm`, `list-templates`, `delete-template`).
 
 ---
 
-## Diagnostic Usage & Safety Boundaries
+## CLI Usage
 
-### Stage 1A (Zero-Traffic)
+### Read-Only Hardware Diagnostics (Zero Writes)
 ```bash
-cargo run --release -p elan7001-cli -- diagnose
+sudo cargo run --release -p elan7001-cli -- diagnose
+sudo cargo run --release -p elan7001-cli -- probe-status
+sudo cargo run --release -p elan7001-cli -- probe-height
+sudo cargo run --release -p elan7001-cli -- probe-width
+sudo cargo run --release -p elan7001-cli -- probe-version
+sudo cargo run --release -p elan7001-cli -- dump-regs          # Next read-only step (reg | 0x40)
 ```
-- Opens `/dev/spidev0.0` and `/dev/hidraw5` strictly `O_RDONLY`, invokes only `SPI_IOC_RD_*` and `HIDIOCG*` ioctls, and verifies `zero_traffic=true` via before/after SPI statistics.
 
-### Stage 1B Phase 1 & Phase 2 (Gated Single-Command Read Probes — Requires User Authorization)
+### Offline PGM / Matcher Workflow (No Hardware Required)
 ```bash
-sudo cargo run --release -p elan7001-cli -- probe-status   # 0x03 (verified: 0x41)
-sudo cargo run --release -p elan7001-cli -- probe-height   # 0x08 (verified: 0x4F; source-derived +1 = 80)
-sudo cargo run --release -p elan7001-cli -- probe-width    # 0x09 (verified: 0x4F; source-derived +1 = 80)
-sudo cargo run --release -p elan7001-cli -- probe-version  # 0x0A only (next)
+cargo run --release -p elan7001-cli -- inspect-pgm sample.pgm
+cargo run --release -p elan7001-cli -- enroll-pgm <user> <finger> s1.pgm s2.pgm s3.pgm
+cargo run --release -p elan7001-cli -- verify-pgm <user> <finger> probe.pgm
+cargo run --release -p elan7001-cli -- list-templates
+cargo run --release -p elan7001-cli -- delete-template <user> <finger>
 ```
-- Each subcommand executes **only** its single `SPI_IOC_MESSAGE(2)` transfer (`TX [cmd, 0xFF]`, `RX 1 byte`, `cs_change=0`), never batching commands automatically.
-- Verifies preflight topology (`spi-ELAN7001:00`, `driver=spidev`, `mode=0`, `8 bpw`, `max_speed_hz > 0`, `bufsiz >= 2`), kernel transfer byte count (`3`), and exact statistics delta (`+1` message, `+2` transfers, `+3` bytes, `0` errors, `0` timeouts).
-- All other opcodes (`reg | 0x40`, resets, calibration, page select, capture, `HIDIOCSFEATURE`) remain disabled.
 
----
+### Gated Live Capture / Enroll / Verify (Requires `--confirm-hardware-write` & `bufsiz >= 16640`)
+```bash
+# Single-CS 16,640-byte readout requires raising spidev.bufsiz first:
+sudo modprobe -r spidev && sudo modprobe spidev bufsiz=32768
 
-## Workspace Structure
-
-```text
-elan7001-rust/
-├── Cargo.toml                  # Workspace manifest
-├── README.md
-├── CHANGELOG.md
-├── KNOWN_ISSUES.md
-├── TODO.md
-├── docs/
-│   ├── HARDWARE.md             # Verified local hardware & sysfs/HID mapping
-│   ├── PROTOCOL.md             # Verified vs. unverified SPI/HID protocol details
-│   ├── RESEARCH_REPORT.md      # Phase 0 research report & upstream analysis
-│   └── DIAGNOSTIC_PLAN.md      # Safe, read-only diagnostic execution plan
-└── crates/
-    ├── elan7001-transport/     # Linux spidev/hidraw read-only ioctls, sysfs, HID descriptor parser
-    ├── elan7001-protocol/      # Verification classifications & source-derived constants (no TX cmds yet)
-    ├── elan7001-capture/       # Image acquisition boundary (scaffold)
-    ├── elan7001-matcher/       # Feature extraction & matching boundary (scaffold)
-    └── elan7001-cli/           # Stage 1A zero-traffic `diagnose` CLI
+# Capture single test frame to PGM (writes calibration tables & polls capture):
+sudo cargo run --release -p elan7001-cli -- capture-raw --out frame.pgm --single-frame --confirm-hardware-write
 ```
 
 ---
 
-## Key Research Findings (Summary)
+## Known Limitations & Hardware Verification Status
 
-1. **`/dev/spidev0.0` is confirmed** to be `spi-ELAN7001:00` via `/sys/class/spidev/spidev0.0/device`.
-2. **Touchpad HID Descriptor Confirmed:** `ASUE1301:00 04F3:3128` declares Vendor-Defined Feature Report ID `0x0E` (4 bytes), matching the `elanspi` HID reset mechanism (`{0x0E, 0x00, 0x00, 0x00, 0x00}`).
-3. **Root Causes of `timed out waiting for image`:**
-   - `spidev.bufsiz` is `4096` bytes on this system; HV frame reads (`16,640` bytes for `80x80` `eFSA80SC`) are split across 5 `SPI_IOC_MESSAGE` ioctls (`4x4096 + 256`), and `libfprint`'s `fpi-spi-transfer.c` has an inverted `cs_change` comparison (`full_length < *transferred + len`), dropping CS mid-frame.
-   - `libfprint`'s `elanspi.c` contains an HV calibration union aliasing bug (`old_data.line_ptr = 0` overwrites the high byte of `hv_data.gdac_value`).
-   - `ELANSPI_HV_CAPTURE_TIMEOUT_USEC` is only 50 ms, and HV `0xe` sensors use press-style geometry while upstream `elanspi` forces `FP_SCAN_TYPE_SWIPE`.
-
-Full details are in [docs/RESEARCH_REPORT.md](docs/RESEARCH_REPORT.md) and [docs/PROTOCOL.md](docs/PROTOCOL.md).
+- Live X415EA tests have confirmed `diagnose`, `0x03`, `0x08`, `0x09`, and `0x0A` only. `dump-regs`, `0x31` reset, HID reset `0x0E`, HV calibration convergence, real `16,640`-byte frame capture, physical mounting orientation (`Rotate90Left`), and real capacitive skin matching still require live user-authorized hardware testing.
+- `elan7001-matcher` thresholds (`min_inliers = 8`, `QualityConfig`) are currently validated on synthetic curved-ridge data and unit/CLI E2E tests and must be tuned against live X415EA skin captures (`dry`/`wet`/partial overlap) before desktop PAM integration.
+- GNOME / Linux PAM integration design & safe non-lockout rollout steps are documented in [docs/DESKTOP_INTEGRATION.md](docs/DESKTOP_INTEGRATION.md) (deferred until live capture/matching is verified).
 
 ---
 
 ## Documentation Index
 
-- [docs/RESEARCH_REPORT.md](docs/RESEARCH_REPORT.md) — Complete Phase 0 hardware & upstream software research report
-- [docs/HARDWARE.md](docs/HARDWARE.md) — VivoBook X415EA hardware topology, sysfs paths, and SPI/HID details
-- [docs/PROTOCOL.md](docs/PROTOCOL.md) — Verified vs. unverified SPI & HID protocol reference
-- [docs/DIAGNOSTIC_PLAN.md](docs/DIAGNOSTIC_PLAN.md) — Safe, read-only diagnostic plan (Milestone 1)
-- [KNOWN_ISSUES.md](KNOWN_ISSUES.md) — Tracked bugs, blockers, unverified assumptions, and historical findings
-- [TODO.md](TODO.md) — Roadmap and prioritized tasks
-- [CHANGELOG.md](CHANGELOG.md) — Milestone and change history
-
----
-
-## License
-
-TBD (to be finalized for upstream/ecosystem compatibility, e.g. dual MIT/Apache-2.0 or LGPL-2.1-or-later).
+- [docs/RESEARCH_REPORT.md](docs/RESEARCH_REPORT.md) — Phase 0 hardware & upstream software research
+- [docs/HARDWARE.md](docs/HARDWARE.md) — ASUS VivoBook X415EA topology, sysfs, and HID metadata
+- [docs/PROTOCOL.md](docs/PROTOCOL.md) — Complete `eFSA80SC` SPI & HID protocol reference (Hardware-Confirmed vs. Source-Verified vs. Unverified)
+- [docs/DIAGNOSTIC_PLAN.md](docs/DIAGNOSTIC_PLAN.md) — Safe incremental hardware verification plan
+- [docs/DESKTOP_INTEGRATION.md](docs/DESKTOP_INTEGRATION.md) — Standalone PAM & GNOME/GDM integration plan with rollback
+- [KNOWN_ISSUES.md](KNOWN_ISSUES.md) — Confirmed bugs, blockers, and unverified assumptions
+- [TODO.md](TODO.md) — Roadmap and verification checklist
+- [CHANGELOG.md](CHANGELOG.md) — Project milestones and change log

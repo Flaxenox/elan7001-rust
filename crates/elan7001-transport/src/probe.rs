@@ -3,7 +3,10 @@ use std::time::Duration;
 
 use crate::diagnose::Stage1aTargets;
 use crate::error::TransportError;
-use crate::spidev::{validate_stage1b_info_tx, InfoTransferResult, SpiInfoProbe};
+use crate::spidev::{
+    validate_readonly_reg_tx, validate_stage1b_info_tx, InfoTransferResult, SpiInfoProbe,
+    SpiTransport,
+};
 use crate::sysfs::{SpiStatisticsDelta, SpiStatisticsSnapshot, SpiSysfsMetadata, SysfsRoot};
 
 /// Expected vs. observed SPI statistics delta verification for Stage 1B single-command probes.
@@ -91,17 +94,10 @@ pub struct Stage1bInfoReport {
     pub warnings: Vec<String>,
 }
 
-/// Runs a single gated Stage 1B read-only info probe (`0x03`, `0x08`, `0x09`, or `0x0A`)
-/// after validating sysfs topology, `spidev` driver binding, and `spidev.bufsiz`.
-pub fn run_stage1b_info_probe<P: SpiInfoProbe>(
+fn validate_sysfs_spidev_binding(
     sysfs: &SysfsRoot,
     targets: &Stage1aTargets,
-    probe: &P,
-    tx: [u8; 2],
-    timeout_warn_threshold: Duration,
-) -> Result<Stage1bInfoReport, TransportError> {
-    validate_stage1b_info_tx(tx)?;
-
+) -> Result<(SpiSysfsMetadata, usize), TransportError> {
     let spi_sysfs = sysfs.read_spi_metadata(
         &targets.spidev_sysfs_name,
         &targets.expected_spi_device,
@@ -123,6 +119,20 @@ pub fn run_stage1b_info_probe<P: SpiInfoProbe>(
         .ok_or_else(|| TransportError::SafetyCheckFailed {
             detail: "spidev.bufsiz is unavailable in sysfs".to_string(),
         })?;
+    Ok((spi_sysfs, bufsiz))
+}
+
+/// Runs a single gated Stage 1B read-only info probe (`0x03`, `0x08`, `0x09`, or `0x0A`)
+/// after validating sysfs topology, `spidev` driver binding, and `spidev.bufsiz`.
+pub fn run_stage1b_info_probe<P: SpiInfoProbe>(
+    sysfs: &SysfsRoot,
+    targets: &Stage1aTargets,
+    probe: &P,
+    tx: [u8; 2],
+    timeout_warn_threshold: Duration,
+) -> Result<Stage1bInfoReport, TransportError> {
+    validate_stage1b_info_tx(tx)?;
+    let (spi_sysfs, bufsiz) = validate_sysfs_spidev_binding(sysfs, targets)?;
 
     let stats_before = sysfs.read_spi_statistics(&targets.expected_spi_device)?;
 
@@ -149,6 +159,65 @@ pub fn run_stage1b_info_probe<P: SpiInfoProbe>(
         stats_delta,
         delta_verification,
         warnings,
+    })
+}
+
+/// Result of a strictly read-only `reg | 0x40` register probe/dump.
+#[derive(Debug, Clone)]
+pub struct Stage1bRegisterDumpReport {
+    pub spidev_path: PathBuf,
+    pub spi_sysfs: SpiSysfsMetadata,
+    pub values: Vec<(u8, u8)>,
+    pub stats_before: SpiStatisticsSnapshot,
+    pub stats_after: SpiStatisticsSnapshot,
+    pub stats_delta: SpiStatisticsDelta,
+    pub delta_verification: InfoDeltaVerification,
+}
+
+/// Reads one or more sensor registers (`0x00..=0x3F`) strictly via `reg | 0x40`
+/// without changing active register page (`0x07`) or issuing any writes.
+pub fn run_stage1b_register_reads<T: SpiTransport>(
+    sysfs: &SysfsRoot,
+    targets: &Stage1aTargets,
+    transport: &mut T,
+    regs: &[u8],
+) -> Result<Stage1bRegisterDumpReport, TransportError> {
+    if regs.is_empty() {
+        return Err(TransportError::SafetyCheckFailed {
+            detail: "register probe requires at least one register address".to_string(),
+        });
+    }
+    for &reg in regs {
+        if reg > 0x3F {
+            return Err(TransportError::SafetyCheckFailed {
+                detail: format!("register address 0x{reg:02X} exceeds read-only range 0x00..=0x3F"),
+            });
+        }
+        validate_readonly_reg_tx(reg | 0x40)?;
+    }
+
+    let (spi_sysfs, _) = validate_sysfs_spidev_binding(sysfs, targets)?;
+    let stats_before = sysfs.read_spi_statistics(&targets.expected_spi_device)?;
+
+    let mut values = Vec::with_capacity(regs.len());
+    for &reg in regs {
+        let val = transport.read_register_byte(reg)?;
+        values.push((reg, val));
+    }
+
+    let stats_after = sysfs.read_spi_statistics(&targets.expected_spi_device)?;
+    let stats_delta = stats_before.diff(&stats_after);
+    let n = regs.len() as u64;
+    let delta_verification = InfoDeltaVerification::verify(n, n * 2, n, n, &stats_delta);
+
+    Ok(Stage1bRegisterDumpReport {
+        spidev_path: targets.spidev_path.clone(),
+        spi_sysfs,
+        values,
+        stats_before,
+        stats_after,
+        stats_delta,
+        delta_verification,
     })
 }
 
@@ -403,5 +472,87 @@ mod tests {
         assert!(matches!(err, TransportError::SafetyCheckFailed { .. }));
         assert_eq!(*probe_dummy.observed_tx.borrow(), None);
         let _ = fs::remove_dir_all(&root_ok);
+    }
+
+    struct MockRegSpiTransport {
+        stats_dir: PathBuf,
+        observed_txs: Vec<Vec<u8>>,
+        response_map: [u8; 64],
+    }
+
+    impl SpiTransport for MockRegSpiTransport {
+        fn device_path(&self) -> &Path {
+            Path::new("/dev/spidev0.0")
+        }
+
+        fn max_bufsiz(&self) -> usize {
+            4096
+        }
+
+        fn preflight_config(&self) -> SpidevConfig {
+            SpidevConfig {
+                mode32: 0,
+                bits_per_word: 8,
+                lsb_first: false,
+                max_speed_hz: 12_000_000,
+            }
+        }
+
+        fn write_command(&mut self, _tx: &[u8]) -> Result<(), TransportError> {
+            unreachable!("read-only test must not issue write_command")
+        }
+
+        fn write_then_read(&mut self, tx: &[u8], rx: &mut [u8]) -> Result<(), TransportError> {
+            self.observed_txs.push(tx.to_vec());
+            let reg = tx[0] & 0x3F;
+            rx[0] = self.response_map[reg as usize];
+            bump_counter(&self.stats_dir.join("messages"), 1);
+            bump_counter(&self.stats_dir.join("transfers"), 2);
+            bump_counter(&self.stats_dir.join("bytes"), 2);
+            bump_counter(&self.stats_dir.join("bytes_tx"), 1);
+            bump_counter(&self.stats_dir.join("bytes_rx"), 1);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn stage1b_register_reads_enforce_readonly_address_and_exact_stats_delta() {
+        let root = setup_mock_sysfs("regdump", Some("spidev"), Some("4096"));
+        let stats_dir = root.join("sys/bus/spi/devices/spi-ELAN7001:00/statistics");
+        let mut resp = [0u8; 64];
+        resp[0x00] = 0x5A;
+        resp[0x17] = 0x12;
+
+        let mut transport = MockRegSpiTransport {
+            stats_dir,
+            observed_txs: Vec::new(),
+            response_map: resp,
+        };
+
+        let report = run_stage1b_register_reads(
+            &SysfsRoot::new(root.join("sys")),
+            &Stage1aTargets::default(),
+            &mut transport,
+            &[0x00, 0x17],
+        )
+        .unwrap();
+
+        assert_eq!(report.values, vec![(0x00, 0x5A), (0x17, 0x12)]);
+        assert_eq!(transport.observed_txs, vec![vec![0x40], vec![0x57]]);
+        assert!(report.delta_verification.exact_match);
+        assert_eq!(report.stats_delta.messages, 2);
+        assert_eq!(report.stats_delta.transfers, 4);
+        assert_eq!(report.stats_delta.bytes_tx, 2);
+        assert_eq!(report.stats_delta.bytes_rx, 2);
+
+        let err = run_stage1b_register_reads(
+            &SysfsRoot::new(root.join("sys")),
+            &Stage1aTargets::default(),
+            &mut transport,
+            &[0x40],
+        )
+        .unwrap_err();
+        assert!(matches!(err, TransportError::SafetyCheckFailed { .. }));
+        let _ = fs::remove_dir_all(&root);
     }
 }

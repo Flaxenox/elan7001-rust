@@ -1,11 +1,9 @@
-//! Protocol classification and verified reference metadata for `ELAN7001`.
-//!
-//! Stage 1A deliberately contains **no** SPI wire command encoders, register
-//! mutation tables, or reset payloads. Only verification classifications and
-//! static hardware identifiers are defined here until Stage 1B and Phase 2
-//! hardware verification are approved.
+//! Protocol classification, command encoding, calibration tables, and frame
+//! reconstruction for the `ELAN7001` (`eFSA80SC`) SPI fingerprint sensor.
 
 #![forbid(unsafe_code)]
+
+pub mod efsa80sc;
 
 use std::fmt;
 

@@ -1,6 +1,6 @@
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::error::TransportError;
@@ -152,6 +152,287 @@ pub struct InfoTransferResult {
     pub preflight_config: SpidevConfig,
 }
 
+fn validate_spidev_mode0_config(cfg: &SpidevConfig) -> Result<(), TransportError> {
+    if cfg.mode_number() != 0 {
+        return Err(TransportError::SafetyCheckFailed {
+            detail: format!(
+                "unexpected SPI mode {} (expected mode 0)",
+                cfg.mode_number()
+            ),
+        });
+    }
+    if cfg.bits_per_word != 8 {
+        return Err(TransportError::SafetyCheckFailed {
+            detail: format!(
+                "unexpected bits_per_word {} (expected 8)",
+                cfg.bits_per_word
+            ),
+        });
+    }
+    if cfg.max_speed_hz == 0 {
+        return Err(TransportError::SafetyCheckFailed {
+            detail: "kernel reported max_speed_hz == 0".to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Validates that a Stage 1B register-read command encodes `(reg | 0x40)` (`reg <= 0x3F`).
+pub fn validate_readonly_reg_tx(cmd_byte: u8) -> Result<(), TransportError> {
+    if (cmd_byte & 0xC0) != 0x40 {
+        return Err(TransportError::SafetyCheckFailed {
+            detail: format!(
+                "read-only register probe requires bit6=1 and bit7=0 (0x40..=0x7F), got 0x{cmd_byte:02X}"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Options governing multi-kilobyte SPI transfer buffering.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SpiTransferOptions {
+    /// If `false` (default, safe), reads exceeding `spidev.bufsiz` fail with
+    /// `TransportError::BufferTooSmall` instead of splitting CS mid-frame.
+    pub allow_split_cs_fallback: bool,
+}
+
+/// Generic half-duplex SPI transport abstraction supporting initialization,
+/// register access, status polling, and full-frame image readout.
+pub trait SpiTransport {
+    fn device_path(&self) -> &Path;
+    fn max_bufsiz(&self) -> usize;
+    fn preflight_config(&self) -> SpidevConfig;
+
+    /// Executes a single write-only transfer (`SPI_IOC_MESSAGE(1)`, `cs_change = 0`).
+    fn write_command(&mut self, tx: &[u8]) -> Result<(), TransportError>;
+
+    /// Executes write-then-read with continuous chip select (`SPI_IOC_MESSAGE(2)`, `cs_change = 0`).
+    fn write_then_read(&mut self, tx: &[u8], rx: &mut [u8]) -> Result<(), TransportError>;
+
+    /// Convenience helper for `reg | 0x40` -> 1 RX byte reads.
+    fn read_register_byte(&mut self, reg: u8) -> Result<u8, TransportError> {
+        if reg > 0x3F {
+            return Err(TransportError::SafetyCheckFailed {
+                detail: format!("register address 0x{reg:02X} exceeds 0x3F"),
+            });
+        }
+        let mut rx = [0u8; 1];
+        self.write_then_read(&[reg | 0x40], &mut rx)?;
+        Ok(rx[0])
+    }
+}
+
+/// Persistent `O_RDWR` Linux `spidev` transport validating `mode=0`, `bpw=8`,
+/// `max_speed_hz > 0`, and kernel `spidev.bufsiz` bounds before issuing ioctls.
+#[derive(Debug)]
+pub struct LinuxSpiTransport {
+    dev_path: PathBuf,
+    file: File,
+    max_bufsiz: usize,
+    preflight_config: SpidevConfig,
+    options: SpiTransferOptions,
+}
+
+impl LinuxSpiTransport {
+    pub fn open(
+        dev_path: &Path,
+        max_bufsiz: usize,
+        options: SpiTransferOptions,
+    ) -> Result<Self, TransportError> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dev_path)
+            .map_err(|e| TransportError::from_io(dev_path, "opening spidev read-write", e))?;
+        let preflight_config = read_spidev_config_from_fd(file.as_raw_fd(), dev_path)?;
+        validate_spidev_mode0_config(&preflight_config)?;
+        Ok(Self {
+            dev_path: dev_path.to_path_buf(),
+            file,
+            max_bufsiz,
+            preflight_config,
+            options,
+        })
+    }
+
+    fn check_bufsiz(&self, len: usize) -> Result<(), TransportError> {
+        if len > self.max_bufsiz {
+            return Err(TransportError::BufferTooSmall {
+                path: self.dev_path.clone(),
+                required: len,
+                actual: self.max_bufsiz,
+                hint: "increase spidev.bufsiz (e.g. `sudo modprobe -r spidev && sudo modprobe spidev bufsiz=32768`, or `/etc/modprobe.d/spidev-elan7001.conf`)".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    fn write_then_read_split(&mut self, tx: &[u8], rx: &mut [u8]) -> Result<(), TransportError> {
+        if self.max_bufsiz == 0 || tx.len() > self.max_bufsiz {
+            return self.check_bufsiz(tx.len().max(1));
+        }
+        let mut tx_xfer = [SpiIocTransfer {
+            tx_buf: tx.as_ptr() as u64,
+            rx_buf: 0,
+            len: tx.len() as u32,
+            cs_change: 1,
+            ..Default::default()
+        }];
+        let req1 = spi_ioc_message(1)?;
+        // SAFETY: `self.file` is open `O_RDWR`, `tx` lives across the ioctl.
+        let n_tx = unsafe {
+            ioctl_iow_slice(
+                self.file.as_raw_fd(),
+                &self.dev_path,
+                req1,
+                "SPI_IOC_MESSAGE(1) split TX",
+                &mut tx_xfer,
+            )?
+        };
+        if n_tx != tx.len() {
+            return Err(TransportError::TransferLengthMismatch {
+                path: self.dev_path.clone(),
+                expected: tx.len(),
+                actual: n_tx,
+            });
+        }
+
+        let total = rx.len();
+        let mut offset = 0usize;
+        while offset < total {
+            let chunk_len = (total - offset).min(self.max_bufsiz);
+            let is_last = offset + chunk_len == total;
+            let mut rx_xfer = [SpiIocTransfer {
+                tx_buf: 0,
+                rx_buf: rx[offset..offset + chunk_len].as_mut_ptr() as u64,
+                len: chunk_len as u32,
+                cs_change: u8::from(!is_last),
+                ..Default::default()
+            }];
+            let n_rx = unsafe {
+                ioctl_iow_slice(
+                    self.file.as_raw_fd(),
+                    &self.dev_path,
+                    req1,
+                    "SPI_IOC_MESSAGE(1) split RX",
+                    &mut rx_xfer,
+                )?
+            };
+            if n_rx != chunk_len {
+                return Err(TransportError::TransferLengthMismatch {
+                    path: self.dev_path.clone(),
+                    expected: chunk_len,
+                    actual: n_rx,
+                });
+            }
+            offset += chunk_len;
+        }
+        Ok(())
+    }
+}
+
+impl SpiTransport for LinuxSpiTransport {
+    fn device_path(&self) -> &Path {
+        &self.dev_path
+    }
+
+    fn max_bufsiz(&self) -> usize {
+        self.max_bufsiz
+    }
+
+    fn preflight_config(&self) -> SpidevConfig {
+        self.preflight_config
+    }
+
+    fn write_command(&mut self, tx: &[u8]) -> Result<(), TransportError> {
+        if tx.is_empty() {
+            return Err(TransportError::SafetyCheckFailed {
+                detail: "write_command requires non-empty TX buffer".to_string(),
+            });
+        }
+        self.check_bufsiz(tx.len())?;
+        let mut xfers = [SpiIocTransfer {
+            tx_buf: tx.as_ptr() as u64,
+            rx_buf: 0,
+            len: tx.len() as u32,
+            cs_change: 0,
+            ..Default::default()
+        }];
+        let req = spi_ioc_message(1)?;
+        // SAFETY: `self.file` is open `O_RDWR`, `tx` lives across the ioctl.
+        let n = unsafe {
+            ioctl_iow_slice(
+                self.file.as_raw_fd(),
+                &self.dev_path,
+                req,
+                "SPI_IOC_MESSAGE(1)",
+                &mut xfers,
+            )?
+        };
+        if n != tx.len() {
+            return Err(TransportError::TransferLengthMismatch {
+                path: self.dev_path.clone(),
+                expected: tx.len(),
+                actual: n,
+            });
+        }
+        Ok(())
+    }
+
+    fn write_then_read(&mut self, tx: &[u8], rx: &mut [u8]) -> Result<(), TransportError> {
+        if tx.is_empty() || rx.is_empty() {
+            return Err(TransportError::SafetyCheckFailed {
+                detail: "write_then_read requires non-empty TX and RX buffers".to_string(),
+            });
+        }
+        let max_segment = tx.len().max(rx.len());
+        if max_segment > self.max_bufsiz {
+            if self.options.allow_split_cs_fallback {
+                return self.write_then_read_split(tx, rx);
+            }
+            self.check_bufsiz(max_segment)?;
+        }
+
+        let mut xfers = [
+            SpiIocTransfer {
+                tx_buf: tx.as_ptr() as u64,
+                rx_buf: 0,
+                len: tx.len() as u32,
+                cs_change: 0,
+                ..Default::default()
+            },
+            SpiIocTransfer {
+                tx_buf: 0,
+                rx_buf: rx.as_mut_ptr() as u64,
+                len: rx.len() as u32,
+                cs_change: 0,
+                ..Default::default()
+            },
+        ];
+        let req = spi_ioc_message(2)?;
+        // SAFETY: `self.file` is open `O_RDWR`, `tx` and `rx` remain alive across ioctl.
+        let n = unsafe {
+            ioctl_iow_slice(
+                self.file.as_raw_fd(),
+                &self.dev_path,
+                req,
+                "SPI_IOC_MESSAGE(2)",
+                &mut xfers,
+            )?
+        };
+        let expected_total = tx.len() + rx.len();
+        if n != expected_total {
+            return Err(TransportError::TransferLengthMismatch {
+                path: self.dev_path.clone(),
+                expected: expected_total,
+                actual: n,
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Validates that a Stage 1B command matches the strict read-only device-info allowlist.
 pub fn validate_stage1b_info_tx(tx: [u8; 2]) -> Result<(), TransportError> {
     if !matches!(tx[0], 0x03 | 0x08 | 0x09 | 0x0A) {
@@ -215,27 +496,7 @@ impl SpiInfoProbe for LinuxSpiInfoProbe {
         let fd = file.as_raw_fd();
 
         let preflight_config = read_spidev_config_from_fd(fd, dev_path)?;
-        if preflight_config.mode_number() != 0 {
-            return Err(TransportError::SafetyCheckFailed {
-                detail: format!(
-                    "unexpected SPI mode {} (expected mode 0)",
-                    preflight_config.mode_number()
-                ),
-            });
-        }
-        if preflight_config.bits_per_word != 8 {
-            return Err(TransportError::SafetyCheckFailed {
-                detail: format!(
-                    "unexpected bits_per_word {} (expected 8)",
-                    preflight_config.bits_per_word
-                ),
-            });
-        }
-        if preflight_config.max_speed_hz == 0 {
-            return Err(TransportError::SafetyCheckFailed {
-                detail: "kernel reported max_speed_hz == 0".to_string(),
-            });
-        }
+        validate_spidev_mode0_config(&preflight_config)?;
 
         let mut rx_byte: u8 = 0;
         let mut xfers = [

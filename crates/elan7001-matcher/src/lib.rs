@@ -1,18 +1,23 @@
-//! Independent fingerprint processing and matching module boundary.
-//!
-//! Intentionally decoupled from `libfprint` and `fprintd`. Implementation will
-//! begin only after verified raw frames are captured in later phases.
+//! Independent pure-Rust fingerprint preprocessing, local keypoint extraction,
+//! rigid RANSAC matching, and template store for `ELAN7001` (`80x80`).
 
 #![forbid(unsafe_code)]
 
+pub mod features;
+pub mod matcher;
+pub mod preprocess;
+pub mod store;
+
 use elan7001_capture::RawSensorFrame;
 
-/// Placeholder match outcome type for future matching pipeline integration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MatchOutcome {
-    Match { score: u32 },
-    NoMatch { score: u32 },
-}
+pub use features::{extract_sample, FingerprintSample, Keypoint, DESCRIPTOR_LEN};
+pub use matcher::{
+    verify_probe, DetailedMatchResult, EnrollmentTemplate, MatchOutcome, MatcherConfig,
+};
+pub use preprocess::{
+    assess_quality, local_ridge_normalize, QualityConfig, QualityError, QualityReport,
+};
+pub use store::{StoreError, TemplateStore};
 
 /// Validates basic frame geometry invariants without assuming sensor model.
 pub fn validate_frame_geometry(frame: &RawSensorFrame) -> bool {

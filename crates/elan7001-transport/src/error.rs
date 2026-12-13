@@ -25,6 +25,13 @@ pub enum TransportError {
         expected: usize,
         actual: usize,
     },
+    /// Kernel `spidev.bufsiz` is too small for single-CS frame transfer.
+    BufferTooSmall {
+        path: PathBuf,
+        required: usize,
+        actual: usize,
+        hint: String,
+    },
     /// Failed to parse sysfs text or binary descriptor bytes.
     ParseError { context: String, detail: String },
     /// Underlying OS I/O error.
@@ -82,6 +89,16 @@ impl fmt::Display for TransportError {
             } => write!(
                 f,
                 "SPI transfer length mismatch on '{}': expected {expected} bytes, kernel reported {actual}",
+                path.display()
+            ),
+            Self::BufferTooSmall {
+                path,
+                required,
+                actual,
+                hint,
+            } => write!(
+                f,
+                "spidev buffer too small for '{}': need >= {required} bytes, kernel bufsiz is {actual} ({hint})",
                 path.display()
             ),
             Self::ParseError { context, detail } => {
