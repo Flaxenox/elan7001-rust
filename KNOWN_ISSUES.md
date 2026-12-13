@@ -42,18 +42,16 @@
 ## 2. Hardware Communication Issues & Blockers
 
 ### BLK-001: Root / Device Node Permissions for `/dev/spidev0.0` and `/dev/hidraw5`
-- **Status:** `ACTIVE BLOCKER` (Confirmed in unprivileged Stage 1A run)
-- **Details:** Both `/dev/spidev0.0` (`crw------- root:root`) and `/dev/hidraw5` (`crw------- root:root`) are root-only by default. Running `elan7001-cli diagnose` unprivileged explicitly reported:
-  - `permission denied while opening spidev read-only on '/dev/spidev0.0' (missing OS privilege/ACL)`
-  - `permission denied while opening hidraw read-only on '/dev/hidraw5' (missing OS privilege/ACL)`
+- **Status:** `ACTIVE BLOCKER` (For unprivileged execution; bypassed via explicit `sudo` during authorized diagnostics)
+- **Details:** Both `/dev/spidev0.0` (`crw------- root:root`) and `/dev/hidraw5` (`crw------- root:root`) are root-only by default. Running `elan7001-cli diagnose` unprivileged explicitly reported `PermissionDenied` for both nodes, whereas privileged `sudo cargo run --release -p elan7001-cli -- diagnose` succeeded cleanly.
 - **Potential Fixes:**
   - Run diagnostic binary with explicit user-authorized privilege (`sudo`) during Phase 1, or create a scoped udev rule matching `SUBSYSTEM=="spidev", ATTRS{modalias}=="acpi:ELAN7001:"` (avoiding blanket `0666` on all `hidraw*` devices, which would expose keyboard/touchpad input).
-- **Testing Status:** Confirmed in Stage 1A (`elan7001-cli diagnose`); sysfs metadata and HID report descriptor (`0444`) remain readable without root.
+- **Testing Status:** Confirmed in both unprivileged and privileged Stage 1A runs.
 
 ### BLK-002: ACPI `SpiSerialBusV2` Parameters Not Exposed Directly in Sysfs
-- **Status:** `ACTIVE BLOCKER` (Verification pending via `SPI_IOC_RD_*` ioctls)
-- **Details:** `/sys/firmware/acpi/tables/DSDT` is `0400 root:root`, and `/sys/bus/spi/devices/spi-ELAN7001:00/` does not expose `max_speed_hz`, `mode`, or `bits_per_word` as sysfs text files. Unprivileged `SPI_IOC_RD_*` queries were blocked by `BLK-001`.
-- **Resolution Path:** Run `elan7001-cli diagnose` with user-authorized privilege or inspect DSDT in a subsequent authorized step.
+- **Status:** `[PARTIALLY RESOLVED]` (2026-12-13 — `spidev` parameters verified; DSDT GPIO inspection still pending)
+- **Details:** `/sys/firmware/acpi/tables/DSDT` is `0400 root:root`, and `/sys/bus/spi/devices/spi-ELAN7001:00/` does not expose `max_speed_hz`, `mode`, or `bits_per_word` as sysfs text files.
+- **Resolution & Remaining Gap:** Privileged Stage 1A `SPI_IOC_RD_*` queries hardware-confirmed `mode=0`, `8 bits/word`, `lsb_first=false`, and `max_speed_hz=12,000,000`. Checking whether DSDT declares any `GpioInt`/`GpioIo` resources for `\_SB_.PC00.SPI0.FPRT` remains pending authorized DSDT inspection.
 
 ### BLK-003: Missing System C Linker (`cc` / `gcc`) Blocks Native Binary Linking
 - **Status:** `[RESOLVED]` (2026-12-13)
@@ -65,10 +63,10 @@
 ## 3. Unverified Assumptions (Must Be Tested Before Protocol Implementation)
 
 1. **Exact Sensor Silicon Variant:** Sysfs SPI stats (`16,640`-byte reads) and `elanspi` HV timeout strings strongly indicate `eFSA80SC` (`sensor_id = 0x0E`, `80x80`, HV mode, non-OTP), **but** this has not yet been directly read from the chip's `0x08` (height), `0x09` (width), `0x0A` (version), and `0x17` registers.
-2. **SPI Bus Parameters:** Exact clock rate (`SPI_IOC_RD_MAX_SPEED_HZ`), CPOL/CPHA (`SPI_IOC_RD_MODE`), CS polarity, and bit order configured by BIOS `X415EA.316` ACPI `DSDT` for `\_SB_.PC00.SPI0.FPRT` are not yet observed.
-3. **HID Reset Necessity & Side Effects on Touchpad `04F3:3128`:** While `ASUE1301:00 04F3:3128` exposes Vendor Feature Report `0x0E` (4 bytes), it is not yet verified whether opening `/dev/hidraw5` and issuing `HIDIOCSFEATURE(5)` for `{0x0E, 0, 0, 0, 0}` is strictly required when `SPIStatus` already shows ready, or if any post-reset delay (`20 ms` in prototype vs `0 ms` in `libfprint`) is needed, and whether touchpad pointer/multitouch input experiences any transient hiccup.
-4. **Physical Sensor Mounting & Scan Type:** `elanspi.h` sets `ELANSPI_90LEFT_ROTATE` for `04F3:3128` and `FP_SCAN_TYPE_SWIPE` globally; whether the X415EA sensor is physically used as a press sensor (like X513/X412 `eFSA80SC`) and its exact orientation remain to be verified once safe image capture is achieved.
-5. **GPIO Interrupts / Wake-on-Touch:** Whether `ELAN7001:00` in X415EA DSDT declares any GPIO interrupt/reset lines (ACPI `_CRS` `GpioInt`/`GpioIo`) is currently unverified without reading DSDT.
+2. **HID Reset Necessity & Side Effects on Touchpad `04F3:3128`:** While `ASUE1301:00 04F3:3128` exposes Vendor Feature Report `0x0E` (4 bytes), it is not yet verified whether opening `/dev/hidraw5` and issuing `HIDIOCSFEATURE(5)` for `{0x0E, 0, 0, 0, 0}` is strictly required when `SPIStatus` already shows ready, or if any post-reset delay (`20 ms` in prototype vs `0 ms` in `libfprint`) is needed, and whether touchpad pointer/multitouch input experiences any transient hiccup.
+3. **Physical Sensor Mounting & Scan Type:** `elanspi.h` sets `ELANSPI_90LEFT_ROTATE` for `04F3:3128` and `FP_SCAN_TYPE_SWIPE` globally; whether the X415EA sensor is physically used as a press sensor (like X513/X412 `eFSA80SC`) and its exact orientation remain to be verified once safe image capture is achieved.
+4. **GPIO Interrupts / Wake-on-Touch:** Whether `ELAN7001:00` in X415EA DSDT declares any GPIO interrupt/reset lines (ACPI `_CRS` `GpioInt`/`GpioIo`) is currently unverified without reading DSDT.
+5. **Pre-Reset Read Response & Active Register Page:** Whether `0x08`/`0x09`/`0x0A` respond cleanly before a software/HID reset and whether register page `0` or `1` is active on initial Stage 1B `reg | 0x40` reads is unverified.
 
 ---
 

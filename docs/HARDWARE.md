@@ -43,7 +43,14 @@ All facts in this document were directly observed on the target machine via read
 - **Current `spidev.bufsiz`:** `4096` (`/sys/module/spidev/parameters/bufsiz`)
 - **Power Management State:** `power/control = auto`, `power/runtime_status = unsupported`
 
-### 2.4 Observed SPI Bus Statistics (`/sys/bus/spi/devices/spi-ELAN7001:00/statistics/`)
+### 2.4 Verified `spidev` Kernel Parameters (Privileged Stage 1A `SPI_IOC_RD_*`)
+Directly queried from `/dev/spidev0.0` via `elan7001-cli diagnose` with zero SPI bus traffic (`+0` messages, `+0` transfers, `+0` bytes):
+- **`SPI_IOC_RD_MODE32`:** `0` (`SPI_MODE_0`: `CPOL=false`, `CPHA=false`, active-low CS `CS_HIGH=false`)
+- **`SPI_IOC_RD_BITS_PER_WORD`:** `8`
+- **`SPI_IOC_RD_LSB_FIRST`:** `false` (MSB-first)
+- **`SPI_IOC_RD_MAX_SPEED_HZ`:** `12,000,000 Hz` (`12 MHz`)
+
+### 2.5 Observed Historical SPI Bus Statistics (`/sys/bus/spi/devices/spi-ELAN7001:00/statistics/`)
 Observed after baseline `fprintd` enrollment attempts (which logged `timed out waiting for image` twice):
 - `messages`: `775`
 - `transfers`: `1268`
@@ -57,7 +64,7 @@ Observed after baseline `fprintd` enrollment attempts (which logged `timed out w
   - `4096-8191` bytes: `8`
   - All other buckets: `0`
 
-Note: `2 * (4 * 4096 + 256) = 33,280` bytes, matching two `16,640`-byte reads (`80 * (80 * 2 + 48)`) split across `4096`-byte `spidev` chunks.
+Note: `2 * (4 * 4096 + 256) = 33,280` bytes, matching two `16,640`-byte reads (`80 * (80 * 2 + 48)`) split across `4096`-byte `spidev` chunks. Additionally, `755` transfers in `2-3` bytes and `503` transfers in `0-1` bytes reflect `libfprint`'s `SPI_IOC_MESSAGE(2)` framing (2-byte TX + 1-byte RX for `0x03`/`0x08`/`0x09`/`0x0A`, and 1-byte TX + 1-byte RX for register reads).
 
 ---
 
@@ -68,8 +75,9 @@ Note: `2 * (4 * 4096 + 256) = 33,280` bytes, matching two `16,640`-byte reads (`
 - **HID_NAME:** `ASUE1301:00 04F3:3128`
 - **Kernel Driver:** `hid-multitouch`
 - **Hidraw Node:** `/dev/hidraw5` (`crw------- root:root`)
+- **HIDIOCGRAWINFO (Privileged Stage 1A):** `bustype=0x0018`, `vendor=0x04f3`, `product=0x3128`
 - **Class Link:** `/sys/class/hidraw/hidraw5/device -> ../../../0018:04F3:3128.0006`
-- **Report Descriptor Size:** `384` bytes (`/sys/bus/hid/devices/0018:04F3:3128.0006/report_descriptor`, mode `0444`; parsed by `elan7001-cli diagnose` into `7` collections and `26` report fields)
+- **Report Descriptor Size:** `384` bytes (verified identically via both `HIDIOCGRDESCSIZE`/`HIDIOCGRDESC` and sysfs `report_descriptor`; parsed into `7` collections and `26` report fields)
 
 ### 3.1 Observed Vendor-Defined HID Feature Report (`0x0E`)
 From `/sys/bus/hid/devices/0018:04F3:3128.0006/report_descriptor` starting at byte offset `0x42`:

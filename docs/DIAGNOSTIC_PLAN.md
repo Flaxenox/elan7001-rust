@@ -8,11 +8,16 @@
 
 Implemented in `elan7001-transport` (`sysfs`, `spidev`, `hidraw`, `hid_descriptor`, `diagnose`) and invoked via `cargo run --release -p elan7001-cli -- diagnose`.
 
-### Observed Stage 1A Execution Results (Unprivileged)
+### Observed Stage 1A Execution Results (Privileged & Unprivileged)
 - **Zero-traffic verified:** `messages=+0, transfers=+0, bytes=+0 (tx=+0/rx=+0), zero_traffic=true`.
-- **Sysfs SPI/ACPI verified:** `/dev/spidev0.0` → `spi-ELAN7001:00` (`driver=spidev`, `modalias=acpi:ELAN7001:`, `bufsiz=4096`), host `intel-lpss` (`8086:A0AA`, subsys `1043:17D2`), ACPI `ELAN7001:00` (`\_SB_.PC00.SPI0.FPRT`, `status=15`).
-- **Sysfs HID & Descriptor verified:** `/dev/hidraw5` → `0018:04F3:3128.0006` (`hid-multitouch`, `ASUE1301:00 04F3:3128`), `384`-byte `report_descriptor` parsed (`7` collections, `26` fields) confirming Feature Report `0x0E` (`UsagePage=0xFF00`, `usages=[1, 197]`, `8` bits × `4`, `0..=255`) inside `Application` (`0x0001`).
-- **Expected Permission Limitations:** Opening `/dev/spidev0.0` (`SPI_IOC_RD_*`) and `/dev/hidraw5` (`HIDIOCG*`) without root returned explicit `PermissionDenied` errors.
+- **Sysfs SPI/ACPI verified (`[HARDWARE-CONFIRMED]`):** `/dev/spidev0.0` → `spi-ELAN7001:00` (`driver=spidev`, `modalias=acpi:ELAN7001:`, `bufsiz=4096`), host `intel-lpss` (`8086:A0AA`, subsys `1043:17D2`), ACPI `ELAN7001:00` (`\_SB_.PC00.SPI0.FPRT`, `status=15`).
+- **Privileged `spidev` ioctl parameters (`[HARDWARE-CONFIRMED]`):**
+  - `SPI_IOC_RD_MODE32`: `0` (`CPOL=false`, `CPHA=false`, active-low CS)
+  - `SPI_IOC_RD_BITS_PER_WORD`: `8`
+  - `SPI_IOC_RD_LSB_FIRST`: `false` (MSB-first)
+  - `SPI_IOC_RD_MAX_SPEED_HZ`: `12,000,000 Hz` (`12 MHz`)
+- **Privileged `hidraw` & Descriptor verified (`[HARDWARE-CONFIRMED]`):** `/dev/hidraw5` → `0018:04F3:3128.0006` (`hid-multitouch`, `ASUE1301:00 04F3:3128`), `HIDIOCGRAWINFO` (`bustype=0x0018, vendor=0x04f3, product=0x3128`), `384`-byte `report_descriptor` (`7` collections, `26` fields) confirming Feature Report `0x0E` (`UsagePage=0xFF00`, `usages=[1, 197]`, `8` bits × `4`, `0..=255`) inside `Application` (`0x0001`).
+- **Unprivileged Permission Limitations:** Opening `/dev/spidev0.0` or `/dev/hidraw5` without `sudo` reports explicit `PermissionDenied` (`root:root 0600`).
 
 ### Enforced Safety Boundaries
 - Device nodes (`/dev/spidev0.0`, `/dev/hidraw5`) are opened strictly `O_RDONLY` (`read(true).write(false)`).
@@ -43,26 +48,36 @@ Implemented in `elan7001-transport` (`sysfs`, `spidev`, `hidraw`, `hid_descripto
 
 ---
 
-## Stage 1B — Strictly Read-Only SPI Sensor Probe (`elan7001-cli diag probe`)
+## Stage 1B — Proposed Strictly Read-Only SPI Sensor Probe (`elan7001-cli probe` — Awaiting Approval)
 
-Only after Stage 1A confirms valid SPI mode, word size, and clock speed, execute **read-only** SPI opcodes documented in `elanspi.c` (NO `0x80` register writes, NO `0x31` swreset, NO `0x04` calibration, NO `0x01` capture, NO HID reset):
+Stage 1A hardware-confirmed `SPI mode 0`, `8 bits/word`, `MSB-first`, `12,000,000 Hz`, and `spidev.bufsiz = 4096`. Because every Stage 1B command uses at most `3` bytes (`<= 4096` with >1300x headroom), Stage 1B requires **no** `spidev.bufsiz` change and **no** chunk splitting.
 
-1. **Read SPI Status (`0x03`):**
-   - Single `SPI_IOC_MESSAGE(2)` (TX `[0x03, 0xFF]`, RX 1 byte) while keeping CS asserted across write+read (matching `fpi-spi-transfer.c` single-message semantics).
-2. **Read Geometry & Version Info:**
-   - `0x08` (Raw Height), `0x09` (Raw Width), `0x0A` (Raw Version).
-   - Compare raw values against `elanspi_sensor_table` (`0x4F, 0x4F` → `80x80` `eFSA80SC` expected).
-3. **Read-Only Register Dump (`0x00..=0x3F`):**
-   - Issue `reg | 0x40` (1-byte TX, 1-byte RX) for `0x00..=0x3F` (64 bytes total, well within `bufsiz = 4096`).
-   - Log hex values and verify `SPI_IOC_RD_*` + SPI statistics delta (`messages`, `errors`, `timedout`).
-4. **Touchpad Sanity Check:**
-   - Confirm `/dev/hidraw5` was untouched and `hid-multitouch` continues normal operation.
+### Framing & Chip-Select Guarantees (Source-Code-Derived)
+- Each probe command uses a single `SPI_IOC_MESSAGE(2)` ioctl (`xfer[0]` TX with `cs_change = 0`, `xfer[1]` RX with `cs_change = 0`), leaving `speed_hz = 0` and `bits_per_word = 0` to inherit the verified `12 MHz` / `8`-bit kernel setup.
+- Per Linux `drivers/spi/spi.c` (`spi_transfer_one_message`), `cs_change = 0` between `xfer[0]` and `xfer[1]` keeps CS asserted continuously across command and response bytes, then deasserts CS on completion — matching `libfprint`'s `fpi-spi-transfer.c` and the historical `503`/`755` `0-1`/`2-3` byte transfers in `/sys/bus/spi/devices/spi-ELAN7001:00/statistics/`.
+
+### Strict Prohibitions (Hard-Enforced in Code)
+- **NO** `reg | 0x80` register writes.
+- **NO** `0x07` page-select writes, `0x31` software resets, `0x04` calibration, or `0x01`/`0x10` capture commands.
+- **NO** `HIDIOCSFEATURE` writes or any access to `/dev/hidraw5`.
+- **NO** arbitrary or undocumented opcodes.
+
+### Phased Read-Only Execution Sequence
+1. **Preflight:** Re-run Stage 1A topology + `bufsiz` check and snapshot `spi-ELAN7001:00/statistics/` before any transfer.
+2. **Single-Command Gate (`0x03` SPI Status):** Send **only** `SPI_IOC_MESSAGE(2)` (`tx=[0x03, 0xFF]`, `rx=1 byte`). Log raw status byte and verify statistics incremented by exact expected `+1` message, `+2` transfers (`+2` TX, `+1` RX), `errors=+0`, `timedout=+0`.
+3. **Geometry & Version Identification (`0x08`, `0x09`, `0x0A`):**
+   - `0x08` (`tx=[0x08, 0xFF]`, `rx=1`), `0x09` (`tx=[0x09, 0xFF]`, `rx=1`), `0x0A` (`tx=[0x0A, 0xFF]`, `rx=1`).
+   - Record raw bytes verbatim and check whether sensor responds cleanly without prior reset (if `0x00`/`0xFF`, report that without issuing a reset).
+4. **Read-Only Register Baseline (`0x00..=0x3F`):**
+   - For each `reg` in `0x00..=0x3F`, issue `SPI_IOC_MESSAGE(2)` (`tx=[reg | 0x40]`, `rx=1`).
+   - Note explicitly that active page (`0` vs `1` on HV sensors) is unverified without `0x07` page selection.
+5. **Postflight:** Snapshot `spi-ELAN7001:00/statistics/` after probing and verify exact transfer count (`68` messages, `136` transfers, `errors=+0`, `timedout=+0`) and zero change to touchpad state.
 
 ---
 
 ## Exit Criteria for Milestone 1
 
-- Exact `max_speed_hz`, `mode`, `bits_per_word`, and `lsb_first` documented in `docs/HARDWARE.md`.
-- Exact sensor dimensions, version byte, `0x03` status byte, and initial `0x00..=0x3F` register baseline documented in `docs/PROTOCOL.md`.
+- Exact `max_speed_hz`, `mode`, `bits_per_word`, and `lsb_first` documented in `docs/HARDWARE.md` *(Complete in Stage 1A)*.
+- Exact sensor dimensions, version byte, `0x03` status byte, and initial `0x00..=0x3F` register baseline documented in `docs/PROTOCOL.md` *(Stage 1B)*.
 - Zero `errors` and zero `timedout` in `/sys/bus/spi/devices/spi-ELAN7001:00/statistics/`.
 - Only after Milestone 1 results are verified and documented will Milestone 2 (`bufsiz` adjustment + controlled reset/calibration/single-frame capture) begin.

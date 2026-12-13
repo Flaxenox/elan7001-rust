@@ -16,10 +16,10 @@
 - [x] Add unit tests with mocked sysfs trees, mocked ioctl probes, and HID descriptor fixtures (`cargo test`, `cargo clippy`, and `cargo fmt --check` all pass).
 - [x] Install host C linker (`gcc` / `build-essential`) and verify `cargo test --workspace` + unprivileged `cargo run --release -p elan7001-cli -- diagnose` (`zero_traffic=true`).
 - [x] Commit (`feat: add zero-traffic hardware diagnostics`) and push Milestone 1A.
+- [x] Run privileged Stage 1A `diagnose` and hardware-confirm `SPI_IOC_RD_*` (`mode=0, 8bpw, MSB-first, 12 MHz`), `HIDIOCGRAWINFO` (`0018:04F3:3128`), `384`-byte HID descriptor (`0x0E`), and `zero_traffic=true`.
 
 ## Phase 1B: Read-Only SPI Sensor Probe (Next — Wait for Explicit Approval)
-- [ ] Optional: run Stage 1A `diagnose` with authorized privilege (or scoped udev ACL) to read `SPI_IOC_RD_*` and `HIDIOCG*` ioctl values on `/dev/spidev0.0` and `/dev/hidraw5`.
-- [ ] Inspect ACPI DSDT `_CRS` for `\_SB_.PC00.SPI0.FPRT` (read-only) to check SPI speed/mode and any GPIO resources.
+- [ ] Inspect ACPI DSDT `_CRS` for `\_SB_.PC00.SPI0.FPRT` (read-only) to check for any GPIO resources.
 - [ ] Implement strictly read-only SPI sensor identification probe (`0x03` status, `0x08` height, `0x09` width, `0x0A` version, read-only register dump `0x00..0x3F` using `reg | 0x40` with NO register writes, NO `0x31` swreset, and NO HID reset first).
 - [ ] Update `docs/PROTOCOL.md`, `docs/HARDWARE.md`, `KNOWN_ISSUES.md`, and `CHANGELOG.md` with observed diagnostic outputs.
 

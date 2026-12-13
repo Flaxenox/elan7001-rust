@@ -11,12 +11,13 @@
 
 | Parameter | Status | Source / Notes |
 |---|---|---|
-| Interface node | **Verified on Target** | `/dev/spidev0.0` → `spi-ELAN7001:00` |
-| Max `spidev` message size (`bufsiz`) | **Verified on Target** | Currently `4096` bytes (`/sys/module/spidev/parameters/bufsiz`); must be `>= 16642` (typically `32768`) for single-CS HV frame readout |
-| SPI Clock (`max_speed_hz`) | **Unverified** | Configured by ACPI `SpiSerialBusV2` in DSDT; neither `elanspi.c` nor `proto/main.cpp` overrides it. Must inspect via `SPI_IOC_RD_MAX_SPEED_HZ`. |
-| SPI Mode (`CPOL`, `CPHA`, `CS_HIGH`) | **Unverified** | Configured by ACPI `SpiSerialBusV2`. Must inspect via `SPI_IOC_RD_MODE32`. |
-| Bits per word | **Unverified** | Expected 8-bit (`SPI_IOC_RD_BITS_PER_WORD` check required). |
-| Bit order | **Unverified** | Expected MSB-first (`SPI_IOC_RD_LSB_FIRST` check required). |
+| Interface node | **Hardware-Confirmed** | `/dev/spidev0.0` → `spi-ELAN7001:00` |
+| Max `spidev` message size (`bufsiz`) | **Hardware-Confirmed** | Currently `4096` bytes (`/sys/module/spidev/parameters/bufsiz`). Kernel `spidev_message()` bounds `tx_total` and `rx_total` (aligned to `ARCH_DMA_MINALIGN`) independently to `<= bufsiz`, returning `-EMSGSIZE` otherwise. |
+| SPI Clock (`max_speed_hz`) | **Hardware-Confirmed** | `12,000,000 Hz` (`12 MHz`), verified via `SPI_IOC_RD_MAX_SPEED_HZ` (zero traffic) |
+| SPI Mode (`CPOL`, `CPHA`, `CS_HIGH`) | **Hardware-Confirmed** | Mode `0` (`0x00000000`: `CPOL=false`, `CPHA=false`, active-low CS), verified via `SPI_IOC_RD_MODE32` |
+| Bits per word | **Hardware-Confirmed** | `8` bits/word, verified via `SPI_IOC_RD_BITS_PER_WORD` |
+| Bit order | **Hardware-Confirmed** | MSB-first (`lsb_first=false`), verified via `SPI_IOC_RD_LSB_FIRST` |
+| Single-CS HV frame buffer requirement | **Source-Code-Derived** | `>= 16,642` bytes (`32768` recommended) per `libfprint` `elanspi.c` / `fpi-spi-transfer.c` for `eFSA80SC` `0x10` frame readout; NOT required for Stage 1B `2-3` byte reads. |
 
 ---
 
@@ -39,9 +40,9 @@
 | `0x07` | Select Register Page | 2 bytes (`[0x07, page]`) | Used on HV/2-page sensors (`page` = `0` or `1`) |
 | `0x31` | Software Reset | 1 byte (`[0x31]`) | Followed by `4 ms` delay (`ELANSPI_INIT_SWRESETDELAY*` / `usleep(4000)`) |
 
-### 3.2 Device Info Read Commands (TX 2 bytes `[cmd, 0xFF]`, then RX 1 byte)
+### 3.2 Device Info Read Commands (`SPI_IOC_MESSAGE(2)`: TX 2 bytes `[cmd, 0xFF]`, then RX 1 byte)
 
-*(Note: `proto/main.cpp` sent 3-byte full duplex `[cmd, 0xFF, 0xFF]` and read byte index 2; `elanspi.c` writes 2 bytes `[cmd, 0xFF]` then reads 1 byte.)*
+*(Source-Code-Derived framing: `libfprint`'s `elanspi.c` + `fpi-spi-transfer.c` issue a single `SPI_IOC_MESSAGE(2)` with `cs_change = 0` so CS stays continuously asserted across `xfer[0]` TX `[cmd, 0xFF]` and `xfer[1]` RX 1 byte while clocking `0x00`; `proto/main.cpp` issued a single 3-byte full-duplex transfer `[cmd, 0xFF, 0xFF]` and read byte 2. Historical `spi-ELAN7001:00` stats show `503` transfers in `0-1` and `755` in `2-3`, matching `SPI_IOC_MESSAGE(2)`.)*
 
 | Opcode | Field | Post-Processing in `elanspi.c` |
 |---|---|---|
@@ -79,6 +80,7 @@
 
 1. Meaning of all bits in `0x03` SPI Status across cold boot, post-HID-reset, post-SW-reset, and post-calibration on X415EA.
 2. Exact reason `elanspi` `0x03` status bit 2 (`0x04`) never sets on Capture #2 on X415EA (`spidev` CS drop vs. `GDAC=0` vs. 50 ms timeout vs. missing reset delay).
-3. Whether X415EA's `ELAN7001` actually reports `0x4F, 0x4F` (+1 = `80x80`) and `ic_version = 2` (`eFSA80SC`), or another variant.
-4. Whether X415EA requires `0xFF`-stripping (`16,640` bytes) or fixed 2-byte line stride (`x571` note in `proto/main.cpp`).
-5. Optimal SPI clock speed and inter-transfer timing on `pxa2xx-spi.3`.
+3. Whether X415EA's `ELAN7001` actually reports `0x4F, 0x4F` (+1 = `80x80`) and `ic_version = 2` (`eFSA80SC`), or another variant, and whether `0x08`/`0x09`/`0x0A` respond cleanly before a software/HID reset.
+4. Which register page (`0` or `1`) is active prior to `0x07` page selection during a strictly read-only Stage 1B `reg | 0x40` dump.
+5. Whether X415EA requires `0xFF`-stripping (`16,640` bytes) or fixed 2-byte line stride (`x571` note in `proto/main.cpp`).
+6. Whether `12,000,000 Hz` (`12 MHz`) ACPI default speed is stable across large reads or requires adjustment on `pxa2xx-spi.3`.
