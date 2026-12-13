@@ -20,9 +20,10 @@
 
 ## Phase 1B: Read-Only SPI Sensor Probe (Incremental Gate Active)
 - [x] **Phase 1 (Verified on Hardware):** Implemented and executed gated `0x03` SPI status probe (`elan7001-cli probe-status`). Observed `0x41` with exact `+1` message, `+2` transfers, `+3` bytes, `0` errors, `0` timeouts.
-- [x] **Phase 2 (In Progress — `probe-height` Verified, `probe-width` Next):** Implemented independently selectable `0x08` (`probe-height`), `0x09` (`probe-width`), and `0x0A` (`probe-version`) probes (no automatic batch execution; `reg | 0x40`, resets, calibration, page select, capture, and HID writes remain disabled).
+- [x] **Phase 2 (In Progress — `probe-height` & `probe-width` Verified, `probe-version` Next):** Implemented independently selectable `0x08` (`probe-height`), `0x09` (`probe-width`), and `0x0A` (`probe-version`) probes (no automatic batch execution; `reg | 0x40`, resets, calibration, page select, capture, and HID writes remain disabled).
 - [x] Run user-authorized `probe-height` (`0x08`): observed raw `0x4F` (`79`, source-derived `raw + 1 = 80`), `+1` message, `+2` transfers, `+3` bytes, `0` errors, `0` timeouts.
-- [ ] Run user-authorized `probe-width` (`0x09`) and `probe-version` (`0x0A`) individually and record raw bytes in `docs/PROTOCOL.md`.
+- [x] Run user-authorized `probe-width` (`0x09`): observed raw `0x4F` (`79`, source-derived `raw + 1 = 80`), `+1` message, `+2` transfers, `+3` bytes, `0` errors, `0` timeouts (source-derived `80 × 80` geometry).
+- [ ] Run user-authorized `probe-version` (`0x0A`) and record raw byte in `docs/PROTOCOL.md`.
 - [ ] Inspect ACPI DSDT `_CRS` for `\_SB_.PC00.SPI0.FPRT` (read-only) to check for any GPIO resources.
 - [ ] **Phase 3 (Gated on Phase 2 results):** Enable read-only `0x00..=0x3F` register dump (`reg | 0x40`) with NO register writes, NO `0x31` swreset, and NO HID reset.
 - [ ] Update `docs/PROTOCOL.md`, `docs/HARDWARE.md`, `KNOWN_ISSUES.md`, and `CHANGELOG.md` with observed diagnostic outputs.

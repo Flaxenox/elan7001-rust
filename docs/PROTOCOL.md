@@ -47,9 +47,9 @@
 | Opcode | Field | Status | Post-Processing / Observations |
 |---|---|---|---|
 | `0x03` | SPI Status | **Hardware-Confirmed (`0x41`)** | Live X415EA Stage 1B Phase 1 returned **`0x41`** (`0b0100_0001`, `+1` msg, `+2` xfers, `+3` bytes, `0` errors, `0` timeouts). Confirmed meaning (from `elanspi.c`): Bit 2 (`0x04`) = image/line ready (`0` in `0x41`). Unverified hypotheses: Bit 0 (`0x01`) = reset/ready flag (`notes.txt`), Bit 6 (`0x40`) = observed in `0x41` and pre-reset `eFSA80SC` `0x4D` in community logs (undocumented; cleared to `0x01` after `0x31` SW reset in `elan-spi-fingerprint#3`), Bit 7 (`0x80`) = calibrated (`notes.txt`). |
-| `0x08` | Raw Sensor Height | **Hardware-Confirmed (`0x4F`) / Interpretation Source-Derived** | Live X415EA Stage 1B Phase 2 returned **`0x4F`** (`79`, `+1` msg, `+2` xfers, `+3` bytes [`+2` TX, `+1` RX], `0` errors, `0` timeouts). Source-code-derived interpretation (`elanspi.c:963`): `raw + 1 = 80` (`0x50`); physical `80`-pixel height is **not** independently confirmed until width/version and capture are verified. |
-| `0x09` | Raw Sensor Width | **Source-Code-Derived** | `elanspi.c:971` computes `sensor_width = raw + 1`. |
-| `0x0A` | Raw IC Version | **Source-Code-Derived** | `elanspi.c:370` computes `(raw_version & 0x70) >> 4` (for `0x50x0x50` / `0x40x0x58` sensors). |
+| `0x08` | Raw Sensor Height | **Hardware-Confirmed (`0x4F`) / Interpretation Source-Derived** | Live X415EA Stage 1B Phase 2 returned **`0x4F`** (`79`, `+1` msg, `+2` xfers, `+3` bytes [`+2` TX, `+1` RX], `0` errors, `0` timeouts). Source-code-derived interpretation (`elanspi.c:963`): `raw + 1 = 80` (`0x50`). |
+| `0x09` | Raw Sensor Width | **Hardware-Confirmed (`0x4F`) / Interpretation Source-Derived** | Live X415EA Stage 1B Phase 2 returned **`0x4F`** (`79`, `+1` msg, `+2` xfers, `+3` bytes [`+2` TX, `+1` RX], `0` errors, `0` timeouts). Source-code-derived interpretation (`elanspi.c:971`): `raw + 1 = 80` (`0x50`). Combined with `0x08 = 0x4F`, yields source-derived **`80 × 80`** geometry (not independently confirmed until `0x0A` version and actual image readout). |
+| `0x0A` | Raw IC Version | **Source-Code-Derived** | `elanspi.c:370` computes `(raw_version & 0x70) >> 4` (for `0x50x0x50` / `0x40x0x58` sensors), distinguishing `eFSA80SA` (`1`) vs `eFSA80SC` (`2`). |
 
 ### 3.3 Register Access Commands
 
@@ -80,7 +80,7 @@
 
 1. Meaning of all bits in `0x03` SPI Status across cold boot, post-HID-reset, post-SW-reset, and post-calibration on X415EA.
 2. Exact reason `elanspi` `0x03` status bit 2 (`0x04`) never sets on Capture #2 on X415EA (`spidev` CS drop vs. `GDAC=0` vs. 50 ms timeout vs. missing reset delay).
-3. Whether X415EA's `ELAN7001` reports `0x4F` for `0x09` width (`raw + 1 = 80` source-derived) and `ic_version = 2` on `0x0A` (`eFSA80SC`), and whether the `0x4F` (`+1 = 80`) height interpretation holds through actual sensor readout (`0x08` returned `0x4F` pre-reset).
+3. Whether X415EA's `ELAN7001` reports `ic_version = 2` (`eFSA80SC`) vs `1` (`eFSA80SA`) on `0x0A`, and whether the `0x4F` + `0x4F` → `80 × 80` source-derived geometry holds through actual image readout (`0x08` and `0x09` both returned `0x4F` pre-reset).
 4. Which register page (`0` or `1`) is active prior to `0x07` page selection during a strictly read-only Stage 1B `reg | 0x40` dump.
 5. Whether X415EA requires `0xFF`-stripping (`16,640` bytes) or fixed 2-byte line stride (`x571` note in `proto/main.cpp`).
 6. Whether `12,000,000 Hz` (`12 MHz`) ACPI default speed is stable across large reads or requires adjustment on `pxa2xx-spi.3`.

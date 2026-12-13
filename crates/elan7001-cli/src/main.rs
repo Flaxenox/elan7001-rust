@@ -821,5 +821,16 @@ mod tests {
         assert!(
             rendered_width.contains("[SOURCE-CODE-DERIVED] elanspi.c interpretation: raw + 1 = 80")
         );
+
+        let mut version_report = report;
+        version_report.transfer.opcode = 0x0A;
+        version_report.transfer.raw_value = 0x20;
+        let rendered_version =
+            format_stage1b_info_report(Stage1bReadCommand::ReadRawVersion, &version_report);
+        assert!(rendered_version.contains("Raw IC Version (0x0A)"));
+        assert!(rendered_version.contains("TX=[0x0A, 0xFF]"));
+        assert!(rendered_version.contains("0x20 (binary 0b00100000, dec 32)"));
+        assert!(rendered_version
+            .contains("[SOURCE-CODE-DERIVED] elanspi.c interpretation: (raw & 0x70) >> 4 = 2"));
     }
 }

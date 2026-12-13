@@ -55,8 +55,9 @@ Stage 1A hardware-confirmed `SPI mode 0`, `8 bits/word`, `MSB-first`, `12,000,00
 ### Observed Stage 1B Phase 1 & Phase 2 Results (Hardware-Confirmed)
 - **`0x03` SPI Status (`probe-status`):** Returned **`0x41`** (`0b0100_0001`, decimal `65`); `+1` message, `+2` transfers (`+3` bytes: `+2` TX, `+1` RX), `0` errors, `0` timeouts. Confirms live SPI communication at `12 MHz` Mode `0` with Bit 2 (`0x04`, image/line ready) clear; Bit 0 (`0x01`) and Bit 6 (`0x40`) remain hypotheses.
 - **`0x08` Raw Height (`probe-height`):** Returned **`0x4F`** (decimal `79`); `+1` message, `+2` transfers (`+3` bytes: `+2` TX, `+1` RX), `0` errors, `0` timeouts. Source-code-derived interpretation (`elanspi.c:963`): `raw + 1 = 80` (not independently confirmed).
+- **`0x09` Raw Width (`probe-width`):** Returned **`0x4F`** (decimal `79`); `+1` message, `+2` transfers (`+3` bytes: `+2` TX, `+1` RX), `0` errors, `0` timeouts. Source-code-derived interpretation (`elanspi.c:971`): `raw + 1 = 80` (combined with `0x08`: source-derived **`80 × 80`** geometry, not independently confirmed).
 
-### Current Implementation Status: Phase 2 (`probe-width` Next, Not Executed)
+### Current Implementation Status: Phase 2 (`probe-version` Next, Not Executed)
 - **Implemented (Independently Selectable, Single-Command Execution Only):**
   - `elan7001-cli probe-status` (`0x03` only)
   - `elan7001-cli probe-height` (`0x08` only)

@@ -2,8 +2,8 @@
 
 Independent userspace Linux fingerprint driver in **Rust** for the **ELAN7001** SPI fingerprint sensor (targeted on the **ASUS VivoBook X415EA**), without depending on `libfprint` or `fprintd`.
 
-> **Development Status:** **Phase 1B (Phase 2 Active) — `0x03` (`0x41`) & `0x08` (`0x4F`) Verified; `probe-width` (`0x09`) Next**  
-> Stage 1A zero-traffic diagnostics, Stage 1B Phase 1 (`0x03` → `0x41`), and Stage 1B Phase 2 height (`0x08` → raw `0x4F` / `79`, source-derived `raw + 1 = 80`) succeeded on the target ASUS VivoBook X415EA with exact `+1` message, `+2` transfers, `+3` bytes, `0` errors, `0` timeouts. Next gated command: `probe-width` (`0x09`). `0x0A`, register reads, resets, calibration, capture, and HID writes remain unexecuted/disabled.
+> **Development Status:** **Phase 1B (Phase 2 Active) — `0x03` (`0x41`), `0x08` (`0x4F`), `0x09` (`0x4F`) Verified; `probe-version` (`0x0A`) Next**  
+> Stage 1A zero-traffic diagnostics, Stage 1B Phase 1 (`0x03` → `0x41`), and Stage 1B Phase 2 geometry (`0x08` → `0x4F`, `0x09` → `0x4F`, source-derived **`80 × 80`** geometry — not yet independently confirmed) succeeded on the target ASUS VivoBook X415EA with exact `+1` message, `+2` transfers, `+3` bytes per probe, `0` errors, `0` timeouts. Next gated command: `probe-version` (`0x0A`). Register reads, resets, calibration, capture, and HID writes remain unexecuted/disabled.
 
 ---
 
@@ -50,8 +50,8 @@ cargo run --release -p elan7001-cli -- diagnose
 ```bash
 sudo cargo run --release -p elan7001-cli -- probe-status   # 0x03 (verified: 0x41)
 sudo cargo run --release -p elan7001-cli -- probe-height   # 0x08 (verified: 0x4F; source-derived +1 = 80)
-sudo cargo run --release -p elan7001-cli -- probe-width    # 0x09 only (next)
-sudo cargo run --release -p elan7001-cli -- probe-version  # 0x0A only
+sudo cargo run --release -p elan7001-cli -- probe-width    # 0x09 (verified: 0x4F; source-derived +1 = 80)
+sudo cargo run --release -p elan7001-cli -- probe-version  # 0x0A only (next)
 ```
 - Each subcommand executes **only** its single `SPI_IOC_MESSAGE(2)` transfer (`TX [cmd, 0xFF]`, `RX 1 byte`, `cs_change=0`), never batching commands automatically.
 - Verifies preflight topology (`spi-ELAN7001:00`, `driver=spidev`, `mode=0`, `8 bpw`, `max_speed_hz > 0`, `bufsiz >= 2`), kernel transfer byte count (`3`), and exact statistics delta (`+1` message, `+2` transfers, `+3` bytes, `0` errors, `0` timeouts).
