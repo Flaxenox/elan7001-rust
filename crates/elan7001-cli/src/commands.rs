@@ -732,7 +732,8 @@ pub fn run_capture_raw(opts: &CaptureRawOptions<'_>) -> ExitCode {
         .read_spi_statistics(&Stage1aTargets::default().expected_spi_device)
         .ok();
 
-    let (mut spi, cfg, cal) = match open_calibrated_session(opts.allow_hid_reset, !opts.no_smooth) {
+    let _ = opts.no_smooth; // Retained as CLI flag for backwards compatibility; default is unsmoothed.
+    let (mut spi, cfg, cal) = match open_calibrated_session(opts.allow_hid_reset, false) {
         Ok(res) => res,
         Err(msg) => {
             eprintln!("error: {msg}");
@@ -860,7 +861,7 @@ pub fn run_enroll_hw(
         _ => {}
     }
 
-    let (mut spi, cfg, cal) = match open_calibrated_session(allow_hid_reset, true) {
+    let (mut spi, cfg, cal) = match open_calibrated_session(allow_hid_reset, false) {
         Ok(res) => res,
         Err(msg) => {
             eprintln!("error: {msg}");
@@ -973,7 +974,7 @@ pub fn run_verify_hw(
         },
     };
 
-    let (mut spi, cfg, cal) = match open_calibrated_session(allow_hid_reset, true) {
+    let (mut spi, cfg, cal) = match open_calibrated_session(allow_hid_reset, false) {
         Ok(res) => res,
         Err(msg) => {
             eprintln!("error: {msg}");
@@ -1062,13 +1063,15 @@ pub fn run_offline_inspect_pgm(path: &Path) -> ExitCode {
         }
     };
     println!(
-        "PGM '{}': {}x{}, range={}, std_dev={:.2}, mean_grad={:.2}, quality_acceptable={}{}",
+        "PGM '{}': {}x{}, range={}, std_dev={:.2}, mean_grad={:.2}, active_grad={:.2}, coh={:.2}, quality_acceptable={}{}",
         path.display(),
         q.width,
         q.height,
         q.contrast_range,
         q.std_dev,
         q.mean_gradient,
+        q.active_gradient,
+        q.ridge_coherence,
         q.acceptable,
         q.reason
             .as_ref()

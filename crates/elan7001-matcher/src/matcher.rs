@@ -385,4 +385,104 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn partial_coverage_smoothed_finger_enrolls_and_rejects_impostors() {
+        // Reproduce partial-coverage (~60% finger, ~40% uncovered hover margin) + 7-tap smooth.
+        let mut base = synthetic_finger_whorl(17, 0.0, 0.0, 0.0, 0.78, 0.0);
+        for y in 0..80usize {
+            for x in 0..80usize {
+                if x + y < 65 {
+                    base.pixels[y * 80 + x] = (15 + x / 2 + y / 2).min(90) as u8;
+                }
+            }
+        }
+        let smoothed_px = elan7001_capture::gaussian_smooth_7tap(&base.pixels, 80, 80);
+        let partial_smoothed = ProcessedFrame {
+            width: 80,
+            height: 80,
+            pixels: smoothed_px,
+        };
+        let s1 = extract_sample(
+            &synthetic_finger_whorl(17, 0.0, 0.0, 0.0, 0.78, 0.0),
+            QualityConfig::default(),
+        )
+        .expect("full finger must pass quality");
+        let s2 = extract_sample(&partial_smoothed, QualityConfig::default())
+            .expect("partial smoothed finger must pass quality");
+        assert!(s2.keypoints.len() >= 12);
+
+        let mut tpl = EnrollmentTemplate::new("flaxenox", "right-index");
+        tpl.push_sample(s1);
+        tpl.push_sample(s2);
+
+        let probe_genuine = extract_sample(
+            &synthetic_finger_whorl(17, 2.0, -2.0, 8.0, 0.78, 0.0),
+            QualityConfig::default(),
+        )
+        .unwrap();
+        let res_ok = verify_probe(&probe_genuine, &tpl, MatcherConfig::default());
+        assert!(matches!(res_ok.outcome, MatchOutcome::Match { .. }));
+
+        let probe_imp = extract_sample(
+            &synthetic_finger_whorl(88, 0.0, 0.0, 0.0, 0.90, 0.0),
+            QualityConfig::default(),
+        )
+        .unwrap();
+        let res_imp = verify_probe(&probe_imp, &tpl, MatcherConfig::default());
+        assert!(matches!(res_imp.outcome, MatchOutcome::NoMatch { .. }));
+    }
+
+    #[test]
+    fn real_captured_pgms_regression_when_present_in_tmp() {
+        use std::path::Path;
+        let finger_p = Path::new("/tmp/elan7001-finger.pgm");
+        let f1_2_p = Path::new("/tmp/f1_2.pgm");
+        let f2_2_p = Path::new("/tmp/f2_2.pgm");
+        let empty_p = Path::new("/tmp/elan7001-empty.pgm");
+        let f1_4_p = Path::new("/tmp/f1_4.pgm");
+        if !(finger_p.exists() && f1_2_p.exists() && f2_2_p.exists()) {
+            return;
+        }
+
+        let fr_finger = elan7001_capture::read_pgm_p5(finger_p).unwrap();
+        let fr_f1_2 = elan7001_capture::read_pgm_p5(f1_2_p).unwrap();
+        let fr_f2_2 = elan7001_capture::read_pgm_p5(f2_2_p).unwrap();
+
+        let s_finger = extract_sample(&fr_finger, QualityConfig::default())
+            .expect("/tmp/elan7001-finger.pgm must pass quality");
+        let s_f1_2 = extract_sample(&fr_f1_2, QualityConfig::default())
+            .expect("/tmp/f1_2.pgm must pass quality");
+        let s_f2_2 = extract_sample(&fr_f2_2, QualityConfig::default())
+            .expect("/tmp/f2_2.pgm must pass quality");
+
+        assert!(s_finger.keypoints.len() >= 32);
+        assert!(s_f1_2.keypoints.len() >= 16);
+        assert!(s_f2_2.keypoints.len() >= 32);
+
+        let mut tpl = EnrollmentTemplate::new("regression", "right-index");
+        tpl.push_sample(s_finger.clone());
+        tpl.push_sample(s_f1_2.clone());
+
+        let imp = verify_probe(&s_f2_2, &tpl, MatcherConfig::default());
+        assert!(
+            matches!(imp.outcome, MatchOutcome::NoMatch { .. }),
+            "impostor f2_2 matched unexpectedly: {imp:?}"
+        );
+
+        if empty_p.exists() {
+            let fr_empty = elan7001_capture::read_pgm_p5(empty_p).unwrap();
+            assert!(
+                extract_sample(&fr_empty, QualityConfig::default()).is_err(),
+                "empty noise frame must be rejected by quality gate"
+            );
+        }
+        if f1_4_p.exists() {
+            let fr_f1_4 = elan7001_capture::read_pgm_p5(f1_4_p).unwrap();
+            assert!(
+                extract_sample(&fr_f1_4, QualityConfig::default()).is_err(),
+                "weak hover-graze frame f1_4 must be rejected by quality gate"
+            );
+        }
+    }
 }

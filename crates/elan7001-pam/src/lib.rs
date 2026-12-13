@@ -89,7 +89,7 @@ impl Default for PamModuleConfig {
             max_tries: 3,
             min_inliers: MatcherConfig::default().min_inliers,
             allow_root: false,
-            smooth: true,
+            smooth: false,
         }
     }
 }
@@ -116,6 +116,8 @@ impl PamModuleConfig {
                 }
             } else if arg == "allow_root" {
                 cfg.allow_root = true;
+            } else if arg == "smooth" {
+                cfg.smooth = true;
             } else if arg == "no_smooth" {
                 cfg.smooth = false;
             }

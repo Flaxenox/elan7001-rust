@@ -314,7 +314,7 @@ pub fn gaussian_smooth_7tap(src: &[u8], width: usize, height: usize) -> Vec<u8> 
                 let sx = (x as isize + k as isize - 3).clamp(0, width as isize - 1) as usize;
                 acc += (row[sx] as u32) * w;
             }
-            horiz[y * width + x] = (acc / WEIGHT_SUM).min(255) as u8;
+            horiz[y * width + x] = ((acc + WEIGHT_SUM / 2) / WEIGHT_SUM).min(255) as u8;
         }
     }
 
@@ -326,7 +326,7 @@ pub fn gaussian_smooth_7tap(src: &[u8], width: usize, height: usize) -> Vec<u8> 
                 let sy = (y as isize + k as isize - 3).clamp(0, height as isize - 1) as usize;
                 acc += (horiz[sy * width + x] as u32) * w;
             }
-            out[y * width + x] = (acc / WEIGHT_SUM).min(255) as u8;
+            out[y * width + x] = ((acc + WEIGHT_SUM / 2) / WEIGHT_SUM).min(255) as u8;
         }
     }
     out

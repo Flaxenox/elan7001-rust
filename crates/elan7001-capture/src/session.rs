@@ -51,7 +51,8 @@ impl Default for CaptureConfig {
             poll_interval: Duration::from_millis(1),
             rotation: Rotation::Rotate90Left,
             press_mode: true,
-            smooth_output: true,
+            // Avoid pre-blurring 80x80 ridges before matcher local normalization & 3x3 smoothing.
+            smooth_output: false,
             use_fixed_row_stride: false,
         }
     }
