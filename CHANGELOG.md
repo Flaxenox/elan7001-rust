@@ -7,7 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
-- Stage 1B Phase 2 independently selectable geometry & version probes (`probe-height` `0x08`, `probe-width` `0x09`, `probe-version` `0x0A`, not yet executed on hardware):
+- Stage 1B Phase 2 independently selectable geometry & version probes (`probe-height` `0x08`, `probe-width` `0x09`, `probe-version` `0x0A`):
+  - Verified live `probe-height` (`0x08`) on X415EA: raw `0x4F` (`79`, source-derived `raw + 1 = 80`), `+1` message, `+2` transfers, `+3` bytes (`+2` TX, `+1` RX), `0` errors, `0` timeouts (`probe-width` `0x09` and `probe-version` `0x0A` await execution).
   - Generalized `Stage1bReadCommand` (`0x03`, `0x08`, `0x09`, `0x0A` only) with source-code-derived decoders (`raw + 1`, `(raw & 0x70) >> 4`) clearly separated from hardware-confirmed raw bytes.
   - Strict opcode allowlist (`0x03 | 0x08 | 0x09 | 0x0A`) and `tx[1] == 0xFF` validation in `SpiInfoProbe` / `LinuxSpiInfoProbe`; each command executes individually without batch automation.
   - Documented live Stage 1B Phase 1 `0x03` probe result (`0x41`, `+1` message, `+2` transfers, `+3` bytes, `0` errors, `0` timeouts) and confirmed vs. hypothesized bit meanings.

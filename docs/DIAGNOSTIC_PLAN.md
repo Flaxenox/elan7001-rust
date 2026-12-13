@@ -52,12 +52,11 @@ Implemented in `elan7001-transport` (`sysfs`, `spidev`, `hidraw`, `hid_descripto
 
 Stage 1A hardware-confirmed `SPI mode 0`, `8 bits/word`, `MSB-first`, `12,000,000 Hz`, and `spidev.bufsiz = 4096`. Because every Stage 1B command uses at most `3` bytes (`<= 4096` with >1300x headroom), Stage 1B requires **no** `spidev.bufsiz` change and **no** chunk splitting.
 
-### Observed Stage 1B Phase 1 Result (`0x03` Status — Hardware-Confirmed)
-- **Observed response:** `0x41` (`0b0100_0001`, decimal `65`).
-- **Exact transfer delta:** `+1` message, `+2` transfers (`+3` bytes: `+2` TX, `+1` RX), `0` errors, `0` timeouts.
-- **Interpretation:** Confirms live SPI communication with the ELAN silicon at `12 MHz` Mode `0` (not `0x00`/`0xFF`), with Bit 2 (`0x04`, image/line ready) clear. Bit 0 (`0x01`) and Bit 6 (`0x40`) meanings remain hypotheses until verified in controlled later phases.
+### Observed Stage 1B Phase 1 & Phase 2 Results (Hardware-Confirmed)
+- **`0x03` SPI Status (`probe-status`):** Returned **`0x41`** (`0b0100_0001`, decimal `65`); `+1` message, `+2` transfers (`+3` bytes: `+2` TX, `+1` RX), `0` errors, `0` timeouts. Confirms live SPI communication at `12 MHz` Mode `0` with Bit 2 (`0x04`, image/line ready) clear; Bit 0 (`0x01`) and Bit 6 (`0x40`) remain hypotheses.
+- **`0x08` Raw Height (`probe-height`):** Returned **`0x4F`** (decimal `79`); `+1` message, `+2` transfers (`+3` bytes: `+2` TX, `+1` RX), `0` errors, `0` timeouts. Source-code-derived interpretation (`elanspi.c:963`): `raw + 1 = 80` (not independently confirmed).
 
-### Current Implementation Status: Phase 2 Geometry & Version Gate Ready (Not Executed)
+### Current Implementation Status: Phase 2 (`probe-width` Next, Not Executed)
 - **Implemented (Independently Selectable, Single-Command Execution Only):**
   - `elan7001-cli probe-status` (`0x03` only)
   - `elan7001-cli probe-height` (`0x08` only)

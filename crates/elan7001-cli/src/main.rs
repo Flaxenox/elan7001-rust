@@ -804,9 +804,22 @@ mod tests {
         };
 
         let rendered = format_stage1b_info_report(Stage1bReadCommand::ReadRawHeight, &report);
+        assert!(rendered.contains("Raw Sensor Height (0x08)"));
+        assert!(rendered.contains("TX=[0x08, 0xFF]"));
         assert!(rendered.contains("0x4F (binary 0b01001111, dec 79)"));
         assert!(rendered.contains("[SOURCE-CODE-DERIVED] elanspi.c interpretation: raw + 1 = 80"));
         assert!(rendered.contains("messages=+1, transfers=+2, bytes=+3 (tx=+2/rx=+1)"));
         assert!(rendered.contains("exact_match=true"));
+
+        let mut width_report = report.clone();
+        width_report.transfer.opcode = 0x09;
+        let rendered_width =
+            format_stage1b_info_report(Stage1bReadCommand::ReadRawWidth, &width_report);
+        assert!(rendered_width.contains("Raw Sensor Width (0x09)"));
+        assert!(rendered_width.contains("TX=[0x09, 0xFF]"));
+        assert!(rendered_width.contains("0x4F (binary 0b01001111, dec 79)"));
+        assert!(
+            rendered_width.contains("[SOURCE-CODE-DERIVED] elanspi.c interpretation: raw + 1 = 80")
+        );
     }
 }

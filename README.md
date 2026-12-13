@@ -2,8 +2,8 @@
 
 Independent userspace Linux fingerprint driver in **Rust** for the **ELAN7001** SPI fingerprint sensor (targeted on the **ASUS VivoBook X415EA**), without depending on `libfprint` or `fprintd`.
 
-> **Development Status:** **Phase 1B (Phase 2 Gate) — `0x03` Verified (`0x41`); Geometry/Version Probes Ready**  
-> Stage 1A zero-traffic diagnostics and Stage 1B Phase 1 (`0x03` status probe → **`0x41`**, `+1` message, `+2` transfers, `+3` bytes, `0` errors, `0` timeouts) succeeded on the target ASUS VivoBook X415EA. Stage 1B Phase 2 adds independently selectable `probe-height` (`0x08`), `probe-width` (`0x09`), and `probe-version` (`0x0A`) commands (awaiting user execution). Register reads, resets, calibration, capture, and HID writes remain disabled.
+> **Development Status:** **Phase 1B (Phase 2 Active) — `0x03` (`0x41`) & `0x08` (`0x4F`) Verified; `probe-width` (`0x09`) Next**  
+> Stage 1A zero-traffic diagnostics, Stage 1B Phase 1 (`0x03` → `0x41`), and Stage 1B Phase 2 height (`0x08` → raw `0x4F` / `79`, source-derived `raw + 1 = 80`) succeeded on the target ASUS VivoBook X415EA with exact `+1` message, `+2` transfers, `+3` bytes, `0` errors, `0` timeouts. Next gated command: `probe-width` (`0x09`). `0x0A`, register reads, resets, calibration, capture, and HID writes remain unexecuted/disabled.
 
 ---
 
@@ -49,8 +49,8 @@ cargo run --release -p elan7001-cli -- diagnose
 ### Stage 1B Phase 1 & Phase 2 (Gated Single-Command Read Probes — Requires User Authorization)
 ```bash
 sudo cargo run --release -p elan7001-cli -- probe-status   # 0x03 (verified: 0x41)
-sudo cargo run --release -p elan7001-cli -- probe-height   # 0x08 only
-sudo cargo run --release -p elan7001-cli -- probe-width    # 0x09 only
+sudo cargo run --release -p elan7001-cli -- probe-height   # 0x08 (verified: 0x4F; source-derived +1 = 80)
+sudo cargo run --release -p elan7001-cli -- probe-width    # 0x09 only (next)
 sudo cargo run --release -p elan7001-cli -- probe-version  # 0x0A only
 ```
 - Each subcommand executes **only** its single `SPI_IOC_MESSAGE(2)` transfer (`TX [cmd, 0xFF]`, `RX 1 byte`, `cs_change=0`), never batching commands automatically.
