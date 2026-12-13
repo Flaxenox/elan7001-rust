@@ -51,6 +51,21 @@
 - Because SPI commands `0x03`, `0x08`, `0x09`, `0x0A`, and `dump-regs` all answered cleanly **without** HID reset (and `0x03=0x41` already has bit `0` set!), live testing must try **without `--allow-hid-reset` first** to avoid touching the active `ASUE1301:00` touchpad unless `0x31` / capture proves HID reset necessary.
 
 ### 2.4 Final First-Capture Safety Review Hardening (`capture-raw`)
-1. **No-Clobber Output Policy (`--overwrite` required):** `validate_output_target` checks parent directory and refuses existing `--out` / `--raw-out` targets **before** opening `/dev/spidev0.0` or mutating sensor state, and `write_pgm_p5_with_policy` / `write_bytes_with_policy` enforce `OpenOptions::create_new(true)` unless `--overwrite` is explicitly passed.
+1. **No-Clobber Output Policy (`--overwrite` required):** `validate_output_target` checks parent directory and refuses existing `--out` / `--raw-out` / `--bg-out` targets **before** opening `/dev/spidev0.0` or mutating sensor state, and `write_pgm_p5_with_policy` / `write_bytes_with_policy` enforce `OpenOptions::create_new(true)` unless `--overwrite` is explicitly passed.
 2. **Split-CS Rejected:** `--allow-split-cs` is explicitly rejected in `parse_capture_raw`, `parse_enroll_hw`, and `parse_verify_hw`; `open_calibrated_session` enforces `driver == "spidev"`, `bufsiz >= 16640`, and `allow_split_cs_fallback: false` before any SPI write.
 3. **Full Statistics Visibility:** `run_capture_raw` snapshots `/sys/bus/spi/devices/spi-ELAN7001:00/statistics/` before calibration and prints the exact SPI delta on success, finger-wait timeout, and error exit paths.
+
+---
+
+## 3. First Live Empty-Sensor Capture Investigation (`/tmp/elan7001-empty.pgm`)
+
+**Observed Hardware Run:** `capture-raw --out /tmp/elan7001-empty.pgm --single-frame --confirm-hardware-write` (no finger on sensor, `hid_reset=false`, `spidev.bufsiz=32768`).
+- **SPI Protocol & GDAC:**
+  - `init_status = 0x41` → `0x31` SW reset cleared bit 6 (`post_reset_status = 0x01`) **without HID reset (`0x0E`)**.
+  - Binary GDAC search converged in `7` iterations (`0x100 → 0x080 → 0x0C0 → 0x0A0 → 0x0B0 → 0x0A8 → 0x0A4`, mean `3004`).
+  - Wire totals (`+188` messages, `+221` transfers, `+150,147` bytes, `0` errors, `0` timeouts) match `152` setup/calib/GDAC messages (`306`B) + `9` captures (`7` calib + `1` bg + `1` fg) × `16,643`B + `18` `0x03` polls (`54`B, `2` polls/frame) **to the exact byte**.
+- **Decoder & Why Image Appeared Noisy (`Empty`, `valid=3244`, `invalid=49%`, `stddev_sq=108`, `mean=7.0` vs PGM `mean=71.62`):**
+  1. The frame had **no finger** (`--single-frame` on empty sensor). Spatial autocorrelation in `/tmp/elan7001-empty.pgm` (`horiz lag-1 = 0.872`, `vert lag-1 = 0.936`, `col_means std = 9.9` vs `row_means std = 5.7`) confirms coherent 2D readout and real hardware row-band structure (rotated to columns via `Rotate90Left`), proving `decode_hv_frame` `0xFF` stripping did not shear rows.
+  2. For two independent empty captures at `mean ≈ 3004`, `P(fg[i] < bg[i]) ≈ 50%`, so `elanspi_correct_with_bg` clamped `3156 / 6400 = 49%` of pixels to `0` (`valid = 3244`), leaving small positive half-normal noise (`mean = 7.0`, `stddev_sq = 108`).
+  3. Quantile stretching (`0%, 30%, 65%, 100%`) hit `q0 = q30 = 0` and stretched `1..8` noise counts into `[64..192]` (`[99..155]` in upstream `elanspi.c`), after which `gaussian_smooth_7tap` blurred `0` and `~143` into `min=8, max=142, mean=71.62`.
+- **Fix Applied (`quantile_normalize_u8` + `--bg-out`):** Updated `quantile_normalize_u8` in [image.rs](file:///home/flaxenox/Projects/elan7001-rust/crates/elan7001-capture/src/image.rs) to match `elanspi_process_frame` (`[0, 99, 155, 255]` with strictly increasing bounds `lvl1 = max(lvl1, lvl0 + 1)`, `lvl2 >= lvl1 + 1`, `lvl3 >= lvl2 + 1`) and added `--bg-out <bg.bin>` to `capture-raw` so the next **real finger** capture saves unprocessed foreground + background pedestals alongside the PGM.

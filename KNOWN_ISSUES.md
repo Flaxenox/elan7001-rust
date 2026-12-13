@@ -54,13 +54,14 @@
 
 ---
 
-## 3. Unverified Assumptions (Pending Live Hardware Verification)
+## 3. Hardware-Verified Transitions & Remaining Unverified Assumptions
 
-1. **`80 × 80` Raw Frame Layout (`0xFF` Stripping vs Fixed Line Stride):** Source confirms `80 * (80*2 + 48) = 16,640` bytes with `0xFF`-stripping yielding `6,400` `u16` pixels (`eFSA80SC`), backed by `0x08=0x4F`, `0x09=0x4F`, `0x0A=0x21` (`ic_version=2`). Not yet confirmed by a live full-frame capture (`0x10`) because `spidev.bufsiz=4096` and capture commands are not yet authorized.
-2. **HID Reset Necessity & Touchpad `04F3:3128` Side Effects:** `HIDIOCSFEATURE(5)` `[0x0E, 0, 0, 0, 0]` on `/dev/hidraw5` is descriptor-verified, but not yet executed live on X415EA.
-3. **Physical Sensor Mounting Rotation:** `elanspi.h` maps `04F3:3128` to `ELANSPI_90LEFT_ROTATE`; must be visually verified once real `PGM` captures are inspected.
-4. **Live Register Active Page & Undocumented Register Side Effects:** Read-only `dump-regs` hardware-confirmed `0x07=0x00`, `0x17=0x00`, `0x27=0x00`, `0x28=0x00`, `0x3D=0xFD` on the currently active page (`+5` msgs, `+10` xfers, `+10` bytes, `0` errors, `0` timeouts), **but** the active boot register page (`0` vs `1`) is not yet independently established without issuing `0x07`. No public `eFSA80SC` register datasheet exists, so default `dump-regs` continues to exclude the `59` unread addresses.
-5. **`0x03` Status Bit 6 (`0x40`) Meaning:** Live `0x03` returned `0x41` (`0x40 | 0x01`); exact meaning of bit `0x40` pre-reset and whether `0x31` clears it to `0x01` remain unverified on X415EA.
+1. **`80 × 80` Raw Frame Layout (`0xFF` Stripping vs High-Value Clipping):** `[VERIFIED FOR EMPTY FRAME]` First live `capture-raw --single-frame` (`spidev.bufsiz=32768`, `hid_reset=false`) captured `9` consecutive `16,640`-byte HV frames (`7` GDAC + `1` bg + `1` fg) matching `+188` messages, `+221` transfers, `+150,147` bytes (`0` errors, `0` timeouts) and decoding smoothly (`horiz lag-1 = 0.872`, `vert lag-1 = 0.936`). Whether real bright finger skin triggers clipped `0xFFFF` pixel bytes (`0xFF` stripped below `12,800`B) remains to be verified on a real finger capture.
+2. **HID Reset Necessity (`0x0E` Feature Report):** `[CONFIRMED UNNEEDED FOR INIT/CALIB]` First live capture succeeded cleanly (`init_status=0x41` → `post_reset=0x01`, GDAC `0x0A4` mean `3004`) with `hid_reset=false` (`--allow-hid-reset` omitted), preserving touchpad `04F3:3128` untouched.
+3. **Physical Sensor Mounting Rotation:** `elanspi.h` maps `04F3:3128` to `ELANSPI_90LEFT_ROTATE`; row-band vertical correlation in `/tmp/elan7001-empty.pgm` confirms readout row orientation, while exact user-relative ridge orientation must be confirmed on a real finger capture.
+4. **Live Register Active Page & Undocumented Register Side Effects:** Read-only `dump-regs` hardware-confirmed `0x07=0x00`, `0x17=0x00`, `0x27=0x00`, `0x28=0x00`, `0x3D=0xFD` on the currently active page (`+5` msgs, `+10` xfers, `+10` bytes, `0` errors, `0` timeouts), **but** the active boot register page (`0` vs `1`) is not yet independently established prior to `0x07`. No public `eFSA80SC` register datasheet exists, so default `dump-regs` continues to exclude the `59` unread addresses.
+5. **`0x03` Status Bit 6 (`0x40`) Transition:** `[CONFIRMED CLEARED BY 0x31]` Pre-reset `0x03` (`0x41`) transitioned to `post_reset_status = 0x01` across `0x31` SW reset (`init_status=0x41`, `post_reset=0x01`, `hid_reset=false`).
+6. **Empty-Frame Noise Amplification in Quantile Stretch (`KI-006`):** On empty/background-subtracted frames where `~49%` of pixels clamp `0` (`raw < bg`), `0%/30%/65%/100%` quantile stretching maps positive `1..8` noise counts into `[99..155]` (`64..192` previously), which `gaussian_smooth_7tap` blurs into cloudy gray (`mean ≈ 71.6`). Real finger-presence classification cleanly distinguishes empty (`stddev_sq = 108`) from ridges (`> 592^2`).
 
 ---
 

@@ -2,9 +2,9 @@
 
 Independent userspace Linux fingerprint driver in **Rust** for the **ELAN7001** (`eFSA80SC`) SPI fingerprint sensor (targeted on the **ASUS VivoBook X415EA**), without depending on `libfprint` or `fprintd`.
 
-> **Development Status:** **Stage 1B Complete (`eFSA80SC`, `dump-regs` Verified); Full Capture Pipeline Audited (`43` offline tests passing); Gated First Capture Pending `spidev.bufsiz >= 16640` & User Authorization**
+> **Development Status:** **First Empty-Sensor Capture Verified (`eFSA80SC`, GDAC `0x0A4`, `0` Errors/Timeouts Without HID Reset); Next: First Live Finger Capture**
 >
-> Live hardware diagnostics (`diagnose`, `probe-status` `0x03=0x41`, `probe-height` `0x08=0x4F`, `probe-width` `0x09=0x4F`, `probe-version` `0x0A=0x21`, and `dump-regs` active-page `0x07=0x00, 0x17=0x00, 0x27=0x00, 0x28=0x00, 0x3D=0xFD`) succeeded on ASUS VivoBook X415EA with exact SPI statistics deltas and zero errors/timeouts.
+> Live hardware diagnostics (`diagnose`, `0x03=0x41`, `0x08=0x4F`, `0x09=0x4F`, `0x0A=0x21`, `dump-regs` `[0x07=0x00, 0x17=0x00, 0x27=0x00, 0x28=0x00, 0x3D=0xFD]`) and first empty-sensor `capture-raw --single-frame` succeeded on ASUS VivoBook X415EA with `bufsiz=32768` and `hid_reset=false` (`post_reset=0x01`, GDAC `0x0A4`, `+188` msgs, `+150,147` bytes, `0` errors, `0` timeouts). Finger-on-sensor ridge capture and matching validation come next.
 >
 > **Important Safety Notice:** Reset (`0x31`), HID reset (`0x0E`), calibration, register writes (`reg | 0x80`), and image capture (`0x01`/`0x10`) have **NOT** been executed against live hardware yet and are strictly gated behind `--confirm-hardware-write` (and `--allow-hid-reset`). All read-only diagnostic commands remain isolated from state-changing paths.
 

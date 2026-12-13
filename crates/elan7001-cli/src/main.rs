@@ -76,6 +76,7 @@ fn main() -> ExitCode {
         Ok(ExtendedCommand::CaptureRaw {
             out_pgm,
             raw_out,
+            bg_out,
             confirm_write,
             allow_hid_reset,
             single_frame,
@@ -85,6 +86,7 @@ fn main() -> ExitCode {
         }) => run_capture_raw(&CaptureRawOptions {
             out_pgm: &out_pgm,
             raw_out: raw_out.as_deref(),
+            bg_out: bg_out.as_deref(),
             confirm_write,
             allow_hid_reset,
             single_frame,

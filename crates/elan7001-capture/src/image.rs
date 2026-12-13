@@ -262,40 +262,35 @@ pub fn rotate_pixels<T: Copy + Default>(
     }
 }
 
-/// Piecewise linear quantile stretch matching `elanspi_process_frame` (`0%, 30%, 65%, 100%` -> `0, 64, 192, 255`).
+/// Piecewise linear quantile stretch matching upstream `elanspi.c:elanspi_process_frame`:
+/// `(0%, 30%, 65%, 100%)` mapped to `(0, 99, 155, 255)` with strictly increasing bounds
+/// (`lvl1 = max(lvl1, lvl0 + 1)`, `lvl2 = max(lvl2, lvl1 + 1)`, `lvl3 = max(lvl3, lvl2 + 1)`).
 pub fn quantile_normalize_u8(values: &[i32]) -> Result<Vec<u8>, ImageError> {
     let mut valid: Vec<i32> = values.iter().copied().filter(|&v| v >= 0).collect();
     if valid.is_empty() {
         return Err(ImageError::NoValidPixels);
     }
     valid.sort_unstable();
-    let last = valid.len() - 1;
-    let q0 = valid[0];
-    let q30 = valid[(last * 30) / 100];
-    let q65 = valid[(last * 65) / 100];
-    let q100 = valid[last];
-
-    let lerp = |val: i32, a: i32, b: i32, out_lo: i32, out_hi: i32| -> u8 {
-        if b <= a {
-            return out_lo as u8;
-        }
-        let num = (val - a) * (out_hi - out_lo);
-        let scaled = out_lo + num / (b - a);
-        scaled.clamp(0, 255) as u8
-    };
+    let len = valid.len();
+    let lvl0 = valid[0];
+    let lvl1 = valid[(len * 3) / 10].max(lvl0 + 1);
+    let lvl2 = valid[(len * 65) / 100].max(lvl1 + 1);
+    let lvl3 = valid[len - 1].max(lvl2 + 1);
 
     let mut out = Vec::with_capacity(values.len());
     for &v in values {
-        if v < 0 {
-            // Invalid clipped/dead pixel mapped to darkest baseline (`0`).
-            out.push(0);
-        } else if v <= q30 {
-            out.push(lerp(v, q0, q30, 0, 64));
-        } else if v <= q65 {
-            out.push(lerp(v, q30, q65, 64, 192));
+        let px = if v < lvl0 {
+            0
+        } else if v > lvl3 {
+            255
+        } else if v < lvl1 {
+            ((v - lvl0) * 99) / (lvl1 - lvl0)
+        } else if v < lvl2 {
+            99 + ((v - lvl1) * 56) / (lvl2 - lvl1)
         } else {
-            out.push(lerp(v, q65, q100, 192, 255));
-        }
+            155 + ((v - lvl2) * 100) / (lvl3 - lvl2)
+        };
+        out.push(px.clamp(0, 255) as u8);
     }
     Ok(out)
 }
@@ -592,5 +587,19 @@ mod tests {
         write_pgm_p5_with_policy(&path, &frame, true).unwrap();
         assert_eq!(decode_pgm_p5(&fs::read(&path).unwrap()).unwrap(), frame);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn quantile_normalize_matches_elanspi_process_frame_on_half_zero_empty_noise() {
+        // Reproduce observed empty-frame distribution (~50% clamped 0, positive noise 1..=30, mean ~7).
+        let mut vals = vec![0i32; 3200];
+        for i in 0..3200 {
+            vals.push(1 + (i % 27));
+        }
+        let norm = quantile_normalize_u8(&vals).unwrap();
+        // With lvl0=0 -> lvl1=1, every 0 stays 0 and v=1 starts at 99 (per `elanspi.c:1316`).
+        assert!(norm[..3200].iter().all(|&p| p == 0));
+        assert_eq!(norm[3200], 99);
+        assert_eq!(*norm.iter().max().unwrap(), 255);
     }
 }

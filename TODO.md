@@ -35,7 +35,8 @@
 - [x] Implement `--confirm-hardware-write`-gated `capture-raw`, `0x31` SW reset, optional `--allow-hid-reset` (`0x0E`), 2-page HV calibration (`HV_PAGE0_TABLE`, `HV_PAGE1_TABLE`, alias-free `GdacSearchState`), and `P5` PGM export.
 - [x] Verify `spidev.bufsiz >= 32768` live on ASUS VivoBook X415EA via zero-traffic `diagnose` (`bufsiz = 32768`, `zero_traffic = true`).
 - [x] Complete final safety review of `capture-raw` (`--allow-split-cs` rejected, no-clobber `--overwrite` guard pre-SPI, `driver=spidev` & `bufsiz>=16640` enforced pre-write, SPI stats delta printed on all paths).
-- [ ] Execute first bounded capture (`capture-raw --out frame.pgm --confirm-hardware-write` without `--allow-hid-reset`) while monitoring touchpad `04F3:3128`.
+- [x] Execute first bounded empty-sensor capture (`capture-raw --out /tmp/elan7001-empty.pgm --single-frame --confirm-hardware-write`, `hid_reset=false`): confirmed `0x31` clears `0x41 -> 0x01`, GDAC converged `0x0A4` in `7` iterations (mean `3004`), `+188` msgs / `+221` xfers / `+150,147` bytes (`0` errors, `0` timeouts), and decoded smooth `80×80` noise (`valid=3244`, `invalid=49%`, `mean=7.0`, `stddev_sq=108`).
+- [ ] Capture first **real finger** sample with `--raw-out` and `--bg-out` (plus `--out`) to confirm fingerprint ridge clarity, check whether high skin capacitance clips `0xFFFF` bytes, and verify physical mounting rotation (`Rotate90Left`).
 - [ ] Inspect first real hardware `80×80` PGM captures to verify raw `0xFF` padding vs. fixed-stride layout and physical rotation (`Rotate90Left`).
 
 ## Phase 3: Acquisition, Matching & Desktop Integration

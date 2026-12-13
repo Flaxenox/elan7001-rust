@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added & Verified (First Hardware Capture Investigation)
+- Verified first empty-sensor `capture-raw --single-frame` run on ASUS VivoBook X415EA (`init_status=0x41`, `post_reset=0x01` **without** HID reset, `gdac=0x0A4` in `7` iters, mean `3004`, `150,147` SPI bytes, `0` errors, `0` timeouts) and documented full pixel/byte analysis in [docs/CAPTURE_PIPELINE_AUDIT.md](docs/CAPTURE_PIPELINE_AUDIT.md) and [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
+- Added `--bg-out <bg.bin>` option to `capture-raw` (protected by the same pre-SPI no-clobber `--overwrite` guard as `--out` and `--raw-out`) so raw foreground and background pedestals can be captured alongside PGM output.
+
+### Fixed (Image Normalization)
+- Aligned `quantile_normalize_u8` in `elan7001-capture` to upstream `elanspi_process_frame` (`[0, 99, 155, 255]` with `lvl1 = max(lvl1, lvl0 + 1)`, `lvl2 = max(lvl2, lvl1 + 1)`, `lvl3 = max(lvl3, lvl2 + 1)`) and added unit test verifying empty-sensor half-zero noise distribution behavior.
+
 ### Hardened (Final `capture-raw` Pre-Capture Safety Review)
 - Enforced no-clobber output protection on `capture-raw` (`validate_output_target` before any SPI access + `OpenOptions::create_new(true)` via `write_pgm_p5_with_policy` / `write_bytes_with_policy` unless `--overwrite` is explicitly passed).
 - Explicitly rejected `--allow-split-cs` in `capture-raw`, `enroll`, and `verify` and locked `open_calibrated_session` to `allow_split_cs_fallback: false` and `driver == "spidev"` + `spidev.bufsiz >= 16640`.

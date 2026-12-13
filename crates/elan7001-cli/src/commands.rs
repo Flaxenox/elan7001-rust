@@ -38,6 +38,7 @@ pub enum ExtendedCommand {
     CaptureRaw {
         out_pgm: PathBuf,
         raw_out: Option<PathBuf>,
+        bg_out: Option<PathBuf>,
         confirm_write: bool,
         allow_hid_reset: bool,
         single_frame: bool,
@@ -100,7 +101,7 @@ pub fn extended_usage_text() -> &'static str {
        elan7001-cli probe-reg <0x00..0x3F> [--allow-unverified]\n    \
        elan7001-cli dump-regs [--include-unverified-0x00-0x3f]\n\n\
      STATE-CHANGING HARDWARE OPERATIONS (require --confirm-hardware-write & spidev.bufsiz >= 16640):\n    \
-       elan7001-cli capture-raw --out <img.pgm> [--raw-out <frame.bin>] [--single-frame] [--overwrite] --confirm-hardware-write [--allow-hid-reset] [--timeout-ms 5000] [--no-smooth]\n    \
+       elan7001-cli capture-raw --out <img.pgm> [--raw-out <fg.bin>] [--bg-out <bg.bin>] [--single-frame] [--overwrite] --confirm-hardware-write [--allow-hid-reset] [--timeout-ms 5000] [--no-smooth]\n    \
        elan7001-cli enroll --user <user> --finger <finger> [--samples 5] [--store <dir>] --confirm-hardware-write [--allow-hid-reset]\n    \
        elan7001-cli verify --user <user> --finger <finger> [--store <dir>] [--min-inliers 8] --confirm-hardware-write [--allow-hid-reset]\n\n\
      OFFLINE PGM & TEMPLATE MANAGEMENT (no hardware access):\n    \
@@ -199,6 +200,7 @@ fn take_opt_val(args: &[String], i: &mut usize, flag: &str) -> Result<String, St
 fn parse_capture_raw(args: &[String]) -> Result<ExtendedCommand, String> {
     let mut out_pgm: Option<PathBuf> = None;
     let mut raw_out: Option<PathBuf> = None;
+    let mut bg_out: Option<PathBuf> = None;
     let mut confirm_write = false;
     let mut allow_hid_reset = false;
     let mut single_frame = false;
@@ -211,6 +213,7 @@ fn parse_capture_raw(args: &[String]) -> Result<ExtendedCommand, String> {
         match args[i].as_str() {
             "--out" => out_pgm = Some(PathBuf::from(take_opt_val(args, &mut i, "--out")?)),
             "--raw-out" => raw_out = Some(PathBuf::from(take_opt_val(args, &mut i, "--raw-out")?)),
+            "--bg-out" => bg_out = Some(PathBuf::from(take_opt_val(args, &mut i, "--bg-out")?)),
             "--confirm-hardware-write" => confirm_write = true,
             "--allow-hid-reset" => allow_hid_reset = true,
             "--allow-split-cs" => {
@@ -233,6 +236,7 @@ fn parse_capture_raw(args: &[String]) -> Result<ExtendedCommand, String> {
     Ok(ExtendedCommand::CaptureRaw {
         out_pgm,
         raw_out,
+        bg_out,
         confirm_write,
         allow_hid_reset,
         single_frame,
@@ -654,10 +658,19 @@ fn open_calibrated_session(
     Ok((spi, cfg, report))
 }
 
+fn write_u16_le_dump(path: &Path, pixels: &[u16], overwrite: bool) -> Result<(), String> {
+    let mut bytes = Vec::with_capacity(pixels.len() * 2);
+    for px in pixels {
+        bytes.extend_from_slice(&px.to_le_bytes());
+    }
+    write_bytes_with_policy(path, &bytes, overwrite).map_err(|e| e.to_string())
+}
+
 /// Parameters controlling a `--confirm-hardware-write`-gated `capture-raw` run.
 pub struct CaptureRawOptions<'a> {
     pub out_pgm: &'a Path,
     pub raw_out: Option<&'a Path>,
+    pub bg_out: Option<&'a Path>,
     pub confirm_write: bool,
     pub allow_hid_reset: bool,
     pub single_frame: bool,
@@ -677,6 +690,12 @@ pub fn run_capture_raw(opts: &CaptureRawOptions<'_>) -> ExitCode {
     }
     if let Some(raw_path) = opts.raw_out {
         if let Err(msg) = validate_output_target(raw_path, opts.overwrite) {
+            eprintln!("error: {msg}");
+            return ExitCode::from(2);
+        }
+    }
+    if let Some(bg_path) = opts.bg_out {
+        if let Err(msg) = validate_output_target(bg_path, opts.overwrite) {
             eprintln!("error: {msg}");
             return ExitCode::from(2);
         }
@@ -708,6 +727,14 @@ pub fn run_capture_raw(opts: &CaptureRawOptions<'_>) -> ExitCode {
         cal.gdac_mean
     );
 
+    if let Some(bg_path) = opts.bg_out {
+        if let Err(err) = write_u16_le_dump(bg_path, &cal.background_frame.pixels, opts.overwrite) {
+            eprintln!("error: failed to write '{}': {err}", bg_path.display());
+            print_hw_spi_stats_delta(stats_before.as_ref());
+            return ExitCode::from(1);
+        }
+    }
+
     if !opts.single_frame {
         eprintln!(
             "Place finger on ELAN7001 sensor now (waiting up to {} ms)...",
@@ -729,12 +756,7 @@ pub fn run_capture_raw(opts: &CaptureRawOptions<'_>) -> ExitCode {
                         return ExitCode::from(1);
                     }
                     if let Some(raw_path) = opts.raw_out {
-                        let mut bytes = Vec::with_capacity(raw.pixels.len() * 2);
-                        for px in &raw.pixels {
-                            bytes.extend_from_slice(&px.to_le_bytes());
-                        }
-                        if let Err(err) = write_bytes_with_policy(raw_path, &bytes, opts.overwrite)
-                        {
+                        if let Err(err) = write_u16_le_dump(raw_path, &raw.pixels, opts.overwrite) {
                             eprintln!("error: failed to write '{}': {err}", raw_path.display());
                             print_hw_spi_stats_delta(stats_before.as_ref());
                             return ExitCode::from(1);
@@ -1233,6 +1255,7 @@ mod tests {
         let code = run_capture_raw(&CaptureRawOptions {
             out_pgm: &existing,
             raw_out: None,
+            bg_out: None,
             confirm_write: true,
             allow_hid_reset: false,
             single_frame: true,
