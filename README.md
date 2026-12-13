@@ -1,0 +1,92 @@
+# elan7001-rust
+
+Independent userspace Linux fingerprint driver in **Rust** for the **ELAN7001** SPI fingerprint sensor (targeted on the **ASUS VivoBook X415EA**), without depending on `libfprint` or `fprintd`.
+
+> **Development Status:** **Phase 0 — Hardware & Protocol Research Complete (Pre-Implementation)**  
+> No speculative SPI commands or driver code have been written yet. Current deliverables consist of verified hardware/protocol research, root-cause analysis of upstream `libfprint` failures, proposed crate architecture, and a read-only diagnostic plan.
+
+---
+
+## Target Hardware
+
+| Component | Observed Value |
+|---|---|
+| Laptop | ASUS VivoBook X415EA (`VivoBook_ASUSLaptop X415EA_X415EA`) |
+| BIOS | `X415EA.316` |
+| Fingerprint ACPI ID | `ELAN7001` (`\_SB_.PC00.SPI0.FPRT`, status `15`) |
+| SPI Controller | Intel LPSS `pxa2xx-spi.3` (`0000:00:1e.2`, PCI `8086:A0AA`, subsys `1043:17D2`) |
+| SPI Device | `spi-ELAN7001:00` (`MODALIAS=acpi:ELAN7001:`) |
+| Kernel Driver / Node | `spidev` → `/dev/spidev0.0` |
+| Touchpad (Companion HID) | `ASUE1301:00 04F3:3128` (`0018:04F3:3128.0006`, `hid-multitouch`) |
+| OS / Kernel | Ubuntu Linux (`7.3.0-15-generic`) |
+
+See [docs/HARDWARE.md](docs/HARDWARE.md) for full sysfs, HID descriptor, and SPI statistics observations.
+
+---
+
+## Project Goals
+
+1. **Pure Userspace Rust Implementation:** Communicate directly via Linux `spidev` (`/dev/spidevN.M`) and `hidraw` (only if hardware reset is verified necessary, without interfering with `hid-multitouch` touchpad input).
+2. **No `libfprint` / `fprintd` Dependency:** Independent library + CLI/daemon architecture.
+3. **Strict Modularity:**
+   - `elan7001-transport`: Safe wrappers around Linux `spidev` & `hidraw` ioctls, sysfs discovery, and `bufsiz` checks.
+   - `elan7001-protocol`: Typed, verified ELAN SPI register/command codecs, state machines, and sensor tables.
+   - `elan7001-capture`: Background subtraction, calibration, finger presence detection, frame normalization/denoising.
+   - `elan7001-matcher`: Independent fingerprint feature extraction / matching (evaluated for small press/swipe sensor geometry).
+   - `elan7001-cli`: Safe read-only diagnostic tools, capture inspection, and enrollment/verification CLI.
+4. **Evidence-First Engineering:** Research first, verify with read-only diagnostics second, implement protocol commands third. Never transmit arbitrary or unverified SPI commands.
+
+---
+
+## Proposed Rust Workspace Structure
+
+```text
+elan7001-rust/
+├── Cargo.toml                  # Workspace manifest
+├── README.md
+├── CHANGELOG.md
+├── KNOWN_ISSUES.md
+├── TODO.md
+├── docs/
+│   ├── HARDWARE.md             # Verified local hardware & sysfs/HID mapping
+│   ├── PROTOCOL.md             # Verified vs. unverified SPI/HID protocol details
+│   ├── RESEARCH_REPORT.md      # Phase 0 research report & upstream analysis
+│   └── DIAGNOSTIC_PLAN.md      # Safe, read-only diagnostic execution plan
+└── crates/
+    ├── elan7001-transport/     # Linux spidev/hidraw ioctl & sysfs/udev discovery
+    ├── elan7001-protocol/      # ELAN SPI command/register encoding & state machine
+    ├── elan7001-capture/       # Calibration, bg subtraction, finger detection, normalization
+    ├── elan7001-matcher/       # Feature extraction & matching (isolated from transport)
+    └── elan7001-cli/           # Diagnostic, capture, enroll & verify CLI
+```
+
+---
+
+## Key Research Findings (Summary)
+
+1. **`/dev/spidev0.0` is confirmed** to be `spi-ELAN7001:00` via `/sys/class/spidev/spidev0.0/device`.
+2. **Touchpad HID Descriptor Confirmed:** `ASUE1301:00 04F3:3128` declares Vendor-Defined Feature Report ID `0x0E` (4 bytes), matching the `elanspi` HID reset mechanism (`{0x0E, 0x00, 0x00, 0x00, 0x00}`).
+3. **Root Causes of `timed out waiting for image`:**
+   - `spidev.bufsiz` is `4096` bytes on this system; HV frame reads (`16,640` bytes for `80x80` `eFSA80SC`) are split across 5 `SPI_IOC_MESSAGE` ioctls (`4x4096 + 256`), and `libfprint`'s `fpi-spi-transfer.c` has an inverted `cs_change` comparison (`full_length < *transferred + len`), dropping CS mid-frame.
+   - `libfprint`'s `elanspi.c` contains an HV calibration union aliasing bug (`old_data.line_ptr = 0` overwrites the high byte of `hv_data.gdac_value`).
+   - `ELANSPI_HV_CAPTURE_TIMEOUT_USEC` is only 50 ms, and HV `0xe` sensors use press-style geometry while upstream `elanspi` forces `FP_SCAN_TYPE_SWIPE`.
+
+Full details are in [docs/RESEARCH_REPORT.md](docs/RESEARCH_REPORT.md) and [docs/PROTOCOL.md](docs/PROTOCOL.md).
+
+---
+
+## Documentation Index
+
+- [docs/RESEARCH_REPORT.md](docs/RESEARCH_REPORT.md) — Complete Phase 0 hardware & upstream software research report
+- [docs/HARDWARE.md](docs/HARDWARE.md) — VivoBook X415EA hardware topology, sysfs paths, and SPI/HID details
+- [docs/PROTOCOL.md](docs/PROTOCOL.md) — Verified vs. unverified SPI & HID protocol reference
+- [docs/DIAGNOSTIC_PLAN.md](docs/DIAGNOSTIC_PLAN.md) — Safe, read-only diagnostic plan (Milestone 1)
+- [KNOWN_ISSUES.md](KNOWN_ISSUES.md) — Tracked bugs, blockers, unverified assumptions, and historical findings
+- [TODO.md](TODO.md) — Roadmap and prioritized tasks
+- [CHANGELOG.md](CHANGELOG.md) — Milestone and change history
+
+---
+
+## License
+
+TBD (to be finalized for upstream/ecosystem compatibility, e.g. dual MIT/Apache-2.0 or LGPL-2.1-or-later).

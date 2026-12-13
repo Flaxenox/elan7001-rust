@@ -1,0 +1,71 @@
+# Known Issues & Development Tracking
+
+> **Policy:** Never delete historical findings when an issue is resolved. Mark entries as `[RESOLVED]` with verification evidence and date.
+
+---
+
+## 1. Confirmed Bugs & Failures
+
+### KI-001: `libfprint` Enrollment Fails with `timed out waiting for image`
+- **Status:** `CONFIRMED` (Baseline observation on target hardware; we are replacing `libfprint`, not patching it)
+- **Observed Behavior:** `fprintd` detects `ElanTech Embedded Fingerprint Sensor`, then logs:
+  `Device reported an error during identify for enroll: timed out waiting for image`
+- **Source Location in Upstream `libfprint`:** `libfprint/drivers/elanspi.c` (`elanspi_capture_hv_handler`, `ELANSPI_CAPTHV_RECV_IMAGE`).
+- **Evidence on Target Machine:**
+  - `journalctl -u fprintd` logged the exact string twice (`16:53:00` and `16:53:37`).
+  - `/sys/bus/spi/devices/spi-ELAN7001:00/statistics/` recorded `33771` RX bytes across `775` messages (`transfer_bytes_histo_4096-8191 = 8`, `transfer_bytes_histo_256-511 = 2`), which equals two `16640`-byte reads (`2 * (4 * 4096 + 256)`) plus status/register reads.
+
+### KI-002: `spidev.bufsiz` Default (4096) Splits HV Frame Transfers
+- **Status:** `CONFIRMED` (Hardware/OS configuration blocker for full-frame HV reads)
+- **Details:** `/sys/module/spidev/parameters/bufsiz` defaults to `4096` in Linux (`drivers/spi/spidev.c`). An HV `eFSA80SC` (`80x80`) frame readout requires `16,640` RX bytes (`80 * (80 * 2 + 48)`) plus `2` TX bytes (`0x10, 0x00`), totaling `16,642` bytes.
+- **Impact:** Single `SPI_IOC_MESSAGE` transfers >4096 bytes fail with `-EMSGSIZE` unless `bufsiz >= 16642` (community drivers recommend `32768`).
+- **Potential Fix (for later capture phase):**
+  - Configure `options spidev bufsiz=32768` (or `65536`) in `/etc/modprobe.d/`, OR test multi-segment `SPI_IOC_MESSAGE(N)` within a single ioctl if `spidev` allows `bufsiz` per-message vs per-transfer (note: `spidev.c` checks *total* message length against `bufsiz`, so increasing `spidev.bufsiz` is required for single-CS `>4096`-byte `spidev` reads).
+- **Testing Status:** Not yet modified on host (awaiting Phase 1 read-only diagnostics first).
+
+### KI-003: Upstream `libfprint` `fpi-spi-transfer.c` Inverted `cs_change` Check
+- **Status:** `CONFIRMED` (Upstream `libfprint` bug; design avoidance in `elan7001-rust`)
+- **Details:** In `libfprint/fpi-spi-transfer.c` (`transfer_chunk`), `if (full_length < *transferred + len)` is always false because `*transferred + len <= full_length`. Thus `cs_change` is never set when splitting transfers across `block_size` chunks, deasserting Chip Select mid-frame after 4096 bytes.
+- **Impact on `elan7001-rust`:** Our `elan7001-transport` crate must enforce single-ioctl transfers checked against `/sys/module/spidev/parameters/bufsiz` and return an explicit `BufferTooSmall` error rather than silently splitting CS-sensitive frame reads.
+
+### KI-004: Upstream `elanspi.c` HV Calibration Union Aliasing (`gdac_value` Clobbered to `0`)
+- **Status:** `CONFIRMED` (Upstream `libfprint` bug documented by `LiorMast/libfprint-elan-3104` commit `60d93caeb7b278ec9bbd65aa13a83457132d8f03`)
+- **Details:** In `elanspi.c`, `old_data.line_ptr = 0` inside `elanspi_capture_hv_handler` overwrites the upper byte of `hv_data.gdac_value` in the shared C union (`0x100 -> 0x000`).
+- **Impact on `elan7001-rust`:** Rust `enum` state representation eliminates C union aliasing bugs by construction.
+
+### KI-005: Upstream `elanspi.c` `WAITUP` / `capture_ssm` Lifecycle Race
+- **Status:** `CONFIRMED` (Upstream `libfprint` bug documented by `kavindamihiran/asus-x513-fingerprint-linux` patch `02-elanspi-capture-race-fix.patch`)
+- **Details:** Reporting finger-up before SSM completion starts a second capture state machine before the first finishes, causing `EBADF` / stuck claims on deactivation.
+
+---
+
+## 2. Hardware Communication Issues & Blockers
+
+### BLK-001: Root / Device Node Permissions for `/dev/spidev0.0` and `/dev/hidraw5`
+- **Status:** `ACTIVE BLOCKER` (for unprivileged userspace testing)
+- **Details:** Both `/dev/spidev0.0` (`crw------- root:root`) and `/dev/hidraw5` (`crw------- root:root`) are root-only by default.
+- **Potential Fixes:**
+  - Run diagnostic binary with explicit user-authorized privilege (`sudo`) during Phase 1, or create a scoped udev rule matching `SUBSYSTEM=="spidev", ATTRS{modalias}=="acpi:ELAN7001:"` (avoiding blanket `0666` on all `hidraw*` devices, which would expose keyboard/touchpad input).
+- **Testing Status:** Pending Milestone 1 diagnostic execution.
+
+### BLK-002: ACPI `SpiSerialBusV2` Parameters Not Exposed Directly in Sysfs
+- **Status:** `ACTIVE BLOCKER` (Verification pending via `SPI_IOC_RD_*` ioctls)
+- **Details:** `/sys/firmware/acpi/tables/DSDT` is `0400 root:root`, and `/sys/bus/spi/devices/spi-ELAN7001:00/` does not expose `max_speed_hz`, `mode`, or `bits_per_word` as sysfs text files.
+- **Resolution Path:** Query `SPI_IOC_RD_MODE32`, `SPI_IOC_RD_LSB_FIRST`, `SPI_IOC_RD_BITS_PER_WORD`, and `SPI_IOC_RD_MAX_SPEED_HZ` on `/dev/spidev0.0` in Milestone 1 (zero SPI bus traffic).
+
+---
+
+## 3. Unverified Assumptions (Must Be Tested Before Protocol Implementation)
+
+1. **Exact Sensor Silicon Variant:** Sysfs SPI stats (`16,640`-byte reads) and `elanspi` HV timeout strings strongly indicate `eFSA80SC` (`sensor_id = 0x0E`, `80x80`, HV mode, non-OTP), **but** this has not yet been directly read from the chip's `0x08` (height), `0x09` (width), `0x0A` (version), and `0x17` registers.
+2. **SPI Bus Parameters:** Exact clock rate (`SPI_IOC_RD_MAX_SPEED_HZ`), CPOL/CPHA (`SPI_IOC_RD_MODE`), CS polarity, and bit order configured by BIOS `X415EA.316` ACPI `DSDT` for `\_SB_.PC00.SPI0.FPRT` are not yet observed.
+3. **HID Reset Necessity & Side Effects on Touchpad `04F3:3128`:** While `ASUE1301:00 04F3:3128` exposes Vendor Feature Report `0x0E` (4 bytes), it is not yet verified whether opening `/dev/hidraw5` and issuing `HIDIOCSFEATURE(5)` for `{0x0E, 0, 0, 0, 0}` is strictly required when `SPIStatus` already shows ready, or if any post-reset delay (`20 ms` in prototype vs `0 ms` in `libfprint`) is needed, and whether touchpad pointer/multitouch input experiences any transient hiccup.
+4. **Physical Sensor Mounting & Scan Type:** `elanspi.h` sets `ELANSPI_90LEFT_ROTATE` for `04F3:3128` and `FP_SCAN_TYPE_SWIPE` globally; whether the X415EA sensor is physically used as a press sensor (like X513/X412 `eFSA80SC`) and its exact orientation remain to be verified once safe image capture is achieved.
+5. **GPIO Interrupts / Wake-on-Touch:** Whether `ELAN7001:00` in X415EA DSDT declares any GPIO interrupt/reset lines (ACPI `_CRS` `GpioInt`/`GpioIo`) is currently unverified without reading DSDT.
+
+---
+
+## 4. Failed Experiments & Results
+
+- *None yet in `elan7001-rust` (no SPI traffic has been sent by this project).*
+- Historical baseline failure: Stock Ubuntu `fprintd 1.94.5` + `libfprint-2-2 1:1.95.2+tod1-1ubuntu2` with `spidev.bufsiz=4096` failed during enrollment with `timed out waiting for image`.

@@ -1,0 +1,18 @@
+# Target & build artifacts
+/target/
+Cargo.lock
+
+# Diagnostic captures & raw biometric dumps (never commit sensor images)
+*.raw
+*.bin
+*.pgm
+*.png
+dumps/
+captures/
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
