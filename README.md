@@ -19,7 +19,7 @@ Independent userspace Linux fingerprint driver in **Rust** for the **ELAN7001** 
 | Fingerprint ACPI ID | `ELAN7001` (`\_SB_.PC00.SPI0.FPRT`, status `15`) |
 | SPI Controller | Intel LPSS `pxa2xx-spi.3` (`0000:00:1e.2`, PCI `8086:A0AA`, subsys `1043:17D2`) |
 | SPI Device | `spi-ELAN7001:00` (`MODALIAS=acpi:ELAN7001:`) |
-| Kernel Driver / Node | `spidev` → `/dev/spidev0.0` (Mode `0`, `8`-bit, MSB-first, `12 MHz`, `bufsiz=4096`) |
+| Kernel Driver / Node | `spidev` → `/dev/spidev0.0` (Mode `0`, `8`-bit, MSB-first, `12 MHz`, live `bufsiz=32768`) |
 | Touchpad (Companion HID) | `ASUE1301:00 04F3:3128` (`0018:04F3:3128.0006`, `hid-multitouch`, `/dev/hidraw5`) |
 | Confirmed Sensor Responses | `0x03=0x41`, `0x08=0x4F` (`80`), `0x09=0x4F` (`80`), `0x0A=0x21` (`eFSA80SC`); active-page regs `0x07=0x00`, `0x17=0x00`, `0x27=0x00`, `0x28=0x00`, `0x3D=0xFD` |
 | OS / Kernel | Ubuntu Linux (`7.3.0-15-generic`) |
@@ -77,8 +77,8 @@ cargo run --release -p elan7001-cli -- delete-template <user> <finger>
 # Single-CS 16,640-byte readout requires raising spidev.bufsiz first:
 sudo modprobe -r spidev && sudo modprobe spidev bufsiz=32768
 
-# Capture single test frame to PGM (writes calibration tables & polls capture):
-sudo cargo run --release -p elan7001-cli -- capture-raw --out frame.pgm --single-frame --confirm-hardware-write
+# Capture single test frame to PGM (writes calibration tables & polls capture; refuses overwrite unless --overwrite):
+sudo cargo run --release -p elan7001-cli -- capture-raw --out frame.pgm --confirm-hardware-write
 ```
 
 ---

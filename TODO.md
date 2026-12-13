@@ -33,7 +33,9 @@
 ## Phase 2: Controlled Reset, Calibration & Live Capture Verification
 - [x] Implement `spidev.bufsiz >= 16640` preflight enforcement (`BufferTooSmall`) + opt-in split-CS testing flag in `elan7001-transport`.
 - [x] Implement `--confirm-hardware-write`-gated `capture-raw`, `0x31` SW reset, optional `--allow-hid-reset` (`0x0E`), 2-page HV calibration (`HV_PAGE0_TABLE`, `HV_PAGE1_TABLE`, alias-free `GdacSearchState`), and `P5` PGM export.
-- [ ] Raise live `spidev.bufsiz` (`options spidev bufsiz=32768`) on ASUS VivoBook X415EA and run gated `capture-raw` (testing without HID reset first, then with `--allow-hid-reset` if needed while monitoring touchpad `04F3:3128`).
+- [x] Verify `spidev.bufsiz >= 32768` live on ASUS VivoBook X415EA via zero-traffic `diagnose` (`bufsiz = 32768`, `zero_traffic = true`).
+- [x] Complete final safety review of `capture-raw` (`--allow-split-cs` rejected, no-clobber `--overwrite` guard pre-SPI, `driver=spidev` & `bufsiz>=16640` enforced pre-write, SPI stats delta printed on all paths).
+- [ ] Execute first bounded capture (`capture-raw --out frame.pgm --confirm-hardware-write` without `--allow-hid-reset`) while monitoring touchpad `04F3:3128`.
 - [ ] Inspect first real hardware `80×80` PGM captures to verify raw `0xFF` padding vs. fixed-stride layout and physical rotation (`Rotate90Left`).
 
 ## Phase 3: Acquisition, Matching & Desktop Integration

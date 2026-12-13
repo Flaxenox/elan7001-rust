@@ -49,3 +49,8 @@
 - Exact report payload `[0x0E, 0x00, 0x00, 0x00, 0x00]` matches both the live `384`-byte HID descriptor (`Report ID 0x0E`, `UsagePage 0xFF00`, `8 bits × 4`) and `elanspi.c` / `proto/main.cpp`.
 - `LinuxHidResetClient` enforces `HIDIOCGRAWINFO` VID/PID `04F3:3128` and `report[0] == 0x0E` prior to `HIDIOCSFEATURE(5)`.
 - Because SPI commands `0x03`, `0x08`, `0x09`, `0x0A`, and `dump-regs` all answered cleanly **without** HID reset (and `0x03=0x41` already has bit `0` set!), live testing must try **without `--allow-hid-reset` first** to avoid touching the active `ASUE1301:00` touchpad unless `0x31` / capture proves HID reset necessary.
+
+### 2.4 Final First-Capture Safety Review Hardening (`capture-raw`)
+1. **No-Clobber Output Policy (`--overwrite` required):** `validate_output_target` checks parent directory and refuses existing `--out` / `--raw-out` targets **before** opening `/dev/spidev0.0` or mutating sensor state, and `write_pgm_p5_with_policy` / `write_bytes_with_policy` enforce `OpenOptions::create_new(true)` unless `--overwrite` is explicitly passed.
+2. **Split-CS Rejected:** `--allow-split-cs` is explicitly rejected in `parse_capture_raw`, `parse_enroll_hw`, and `parse_verify_hw`; `open_calibrated_session` enforces `driver == "spidev"`, `bufsiz >= 16640`, and `allow_split_cs_fallback: false` before any SPI write.
+3. **Full Statistics Visibility:** `run_capture_raw` snapshots `/sys/bus/spi/devices/spi-ELAN7001:00/statistics/` before calibration and prints the exact SPI delta on success, finger-wait timeout, and error exit paths.

@@ -78,8 +78,8 @@ fn main() -> ExitCode {
             raw_out,
             confirm_write,
             allow_hid_reset,
-            allow_split_cs,
             single_frame,
+            overwrite,
             timeout_ms,
             no_smooth,
         }) => run_capture_raw(&CaptureRawOptions {
@@ -87,8 +87,8 @@ fn main() -> ExitCode {
             raw_out: raw_out.as_deref(),
             confirm_write,
             allow_hid_reset,
-            allow_split_cs,
             single_frame,
+            overwrite,
             timeout_ms,
             no_smooth,
         }),
@@ -99,7 +99,6 @@ fn main() -> ExitCode {
             store_dir,
             confirm_write,
             allow_hid_reset,
-            allow_split_cs,
         }) => run_enroll_hw(
             &user,
             &finger,
@@ -107,7 +106,6 @@ fn main() -> ExitCode {
             store_dir.as_deref(),
             confirm_write,
             allow_hid_reset,
-            allow_split_cs,
         ),
         Ok(ExtendedCommand::VerifyHw {
             user,
@@ -115,7 +113,6 @@ fn main() -> ExitCode {
             store_dir,
             confirm_write,
             allow_hid_reset,
-            allow_split_cs,
             min_inliers,
         }) => run_verify_hw(
             &user,
@@ -123,7 +120,6 @@ fn main() -> ExitCode {
             store_dir.as_deref(),
             confirm_write,
             allow_hid_reset,
-            allow_split_cs,
             min_inliers,
         ),
         Ok(ExtendedCommand::InspectPgm { path }) => run_offline_inspect_pgm(&path),

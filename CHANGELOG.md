@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Hardened (Final `capture-raw` Pre-Capture Safety Review)
+- Enforced no-clobber output protection on `capture-raw` (`validate_output_target` before any SPI access + `OpenOptions::create_new(true)` via `write_pgm_p5_with_policy` / `write_bytes_with_policy` unless `--overwrite` is explicitly passed).
+- Explicitly rejected `--allow-split-cs` in `capture-raw`, `enroll`, and `verify` and locked `open_calibrated_session` to `allow_split_cs_fallback: false` and `driver == "spidev"` + `spidev.bufsiz >= 16640`.
+- Added sysfs SPI statistics delta reporting (`messages`, `transfers`, `bytes_tx`, `bytes_rx`, `errors`, `timedout`) across success, timeout, and error exit paths in `run_capture_raw`.
+- Recorded live host `spidev.bufsiz = 32768` (`zero_traffic = true`) in [KNOWN_ISSUES.md](KNOWN_ISSUES.md), [TODO.md](TODO.md), and [README.md](README.md).
+
 ### Added & Verified
 - **Hardware-Confirmed Stage 1B `dump-regs` Baseline (ASUS VivoBook X415EA):** Recorded live active-page read-only values `0x07=0x00`, `0x17=0x00`, `0x27=0x00`, `0x28=0x00`, `0x3D=0xFD` (`messages=+5, transfers=+10, bytes=+10 (tx=+5/rx=+5), errors=+0, timedout=+0, exact_match=true`) in [docs/PROTOCOL.md](docs/PROTOCOL.md), [docs/DIAGNOSTIC_PLAN.md](docs/DIAGNOSTIC_PLAN.md), [TODO.md](TODO.md), and [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
 - **Capture Pipeline Audit ([docs/CAPTURE_PIPELINE_AUDIT.md](docs/CAPTURE_PIPELINE_AUDIT.md)):** Documented every operation in execution order (wires, CS, delays, `bufsiz=4096`, HID gating, error recovery, and Confirmed vs. Source-Supported vs. Unknown classifications).

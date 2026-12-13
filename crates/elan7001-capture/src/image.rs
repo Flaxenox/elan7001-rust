@@ -1,7 +1,8 @@
 //! Raw frame background correction, rotation, normalization, smoothing, and PGM P5 I/O.
 
 use std::fmt;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
 use std::path::Path;
 
 use elan7001_protocol::efsa80sc::{EFSA80SC_HEIGHT, EFSA80SC_PIXEL_COUNT, EFSA80SC_WIDTH};
@@ -472,8 +473,38 @@ pub fn decode_pgm_p5(bytes: &[u8]) -> Result<ProcessedFrame, ImageError> {
 }
 
 pub fn write_pgm_p5(path: &Path, frame: &ProcessedFrame) -> Result<(), ImageError> {
+    write_pgm_p5_with_policy(path, frame, true)
+}
+
+/// Writes `bytes` to `path`, refusing existing files unless `overwrite` is `true`
+/// (`O_CREAT | O_EXCL` via `OpenOptions::create_new(true)` when `!overwrite`).
+pub fn write_bytes_with_policy(
+    path: &Path,
+    bytes: &[u8],
+    overwrite: bool,
+) -> Result<(), ImageError> {
+    let mut opts = OpenOptions::new();
+    opts.write(true);
+    if overwrite {
+        opts.create(true).truncate(true);
+    } else {
+        opts.create_new(true);
+    }
+    let mut file = opts
+        .open(path)
+        .map_err(|e| ImageError::Io(format!("{}: {e}", path.display())))?;
+    file.write_all(bytes)
+        .map_err(|e| ImageError::Io(format!("{}: {e}", path.display())))
+}
+
+/// Writes a PGM `P5` file, refusing to clobber existing files unless `overwrite == true`.
+pub fn write_pgm_p5_with_policy(
+    path: &Path,
+    frame: &ProcessedFrame,
+    overwrite: bool,
+) -> Result<(), ImageError> {
     let encoded = encode_pgm_p5(frame)?;
-    fs::write(path, encoded).map_err(|e| ImageError::Io(format!("{}: {e}", path.display())))
+    write_bytes_with_policy(path, &encoded, overwrite)
 }
 
 pub fn read_pgm_p5(path: &Path) -> Result<ProcessedFrame, ImageError> {
@@ -538,5 +569,28 @@ mod tests {
         let smoothed = gaussian_smooth_7tap(&rot, 80, 80);
         assert_eq!(smoothed.len(), 6400);
         assert!(smoothed[79] > 0 && smoothed[79] < 255);
+    }
+
+    #[test]
+    fn write_pgm_p5_with_policy_refuses_overwrite_unless_explicitly_enabled() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("elan7001-noclobber-{nanos}.pgm"));
+        fs::write(&path, b"EXISTING").unwrap();
+
+        let frame = ProcessedFrame {
+            width: 2,
+            height: 2,
+            pixels: vec![1, 2, 3, 4],
+        };
+        let err = write_pgm_p5_with_policy(&path, &frame, false).unwrap_err();
+        assert!(matches!(err, ImageError::Io(_)));
+        assert_eq!(fs::read(&path).unwrap(), b"EXISTING");
+
+        write_pgm_p5_with_policy(&path, &frame, true).unwrap();
+        assert_eq!(decode_pgm_p5(&fs::read(&path).unwrap()).unwrap(), frame);
+        let _ = fs::remove_file(&path);
     }
 }

@@ -16,11 +16,11 @@
   - `/sys/bus/spi/devices/spi-ELAN7001:00/statistics/` recorded `33771` RX bytes across `775` messages (`transfer_bytes_histo_4096-8191 = 8`, `transfer_bytes_histo_256-511 = 2`), which equals two `16640`-byte reads (`2 * (4 * 4096 + 256)`) plus status/register reads.
 
 ### KI-002: `spidev.bufsiz` Default (4096) Splits HV Frame Transfers
-- **Status:** `CONFIRMED` (Hardware/OS configuration blocker for full-frame HV reads)
+- **Status:** `[PARTIALLY RESOLVED]` (2026-12-13 — host live `bufsiz=32768` verified via `diagnose` with zero traffic; transient until reboot unless persisted in `/etc/modprobe.d/`)
 - **Details:** `/sys/module/spidev/parameters/bufsiz` defaults to `4096` in Linux (`drivers/spi/spidev.c`). An HV `eFSA80SC` (`80x80`) frame readout requires `16,640` RX bytes (`80 * (80 * 2 + 48)`) plus `2` TX bytes (`0x10, 0x00`).
 - **Impact:** Single-CS `SPI_IOC_MESSAGE` transfers `> 4096` bytes fail with `-EMSGSIZE` unless `bufsiz >= 16640` (`32768` recommended).
-- **Mitigation Implemented in `elan7001-transport`:** `LinuxSpiTransport` reads `/sys/module/spidev/parameters/bufsiz` before full-frame reads and fails explicitly with `TransportError::BufferTooSmall` (giving exact `modprobe spidev bufsiz=32768` remediation instructions) instead of silently corrupting CS framing. An explicit `allow_split_cs_fallback` flag exists strictly for isolated testing if CS stays idle between chunks.
-- **Host Status:** Not yet modified on host (`spidev.bufsiz` remains `4096` until user authorizes capture testing).
+- **Mitigation Implemented in `elan7001-transport` & `elan7001-cli`:** `open_calibrated_session` enforces `bufsiz >= 16640` before issuing any capture/calibration commands, `--allow-split-cs` is explicitly rejected on all real-hardware CLI subcommands (`capture-raw`, `enroll`, `verify`), and `LinuxSpiTransport` fails with `TransportError::BufferTooSmall` if too small.
+- **Host Status:** Confirmed `spidev.bufsiz = 32768` on current running kernel via zero-traffic `diagnose` (`messages=+0, transfers=+0, bytes=+0`).
 
 ### KI-003: Upstream `libfprint` `fpi-spi-transfer.c` Inverted `cs_change` Check
 - **Status:** `CONFIRMED` (Upstream `libfprint` bug; design avoidance in `elan7001-rust`)

@@ -7,7 +7,8 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use elan7001_capture::{
-    read_pgm_p5, write_pgm_p5, CaptureConfig, CaptureSession, FingerPresence, Rotation,
+    read_pgm_p5, write_bytes_with_policy, write_pgm_p5_with_policy, CaptureConfig, CaptureSession,
+    FingerPresence, Rotation,
 };
 use elan7001_matcher::{
     assess_quality, extract_sample, verify_probe, EnrollmentTemplate, MatchOutcome, MatcherConfig,
@@ -19,7 +20,8 @@ use elan7001_protocol::efsa80sc::{
 use elan7001_protocol::Stage1bReadCommand;
 use elan7001_transport::{
     run_stage1b_register_reads, LinuxHidResetClient, LinuxSpiRegisterProbe, LinuxSpiTransport,
-    SpiTransferOptions, Stage1aTargets, Stage1bRegisterDumpReport, SysfsRoot,
+    SpiStatisticsSnapshot, SpiTransferOptions, Stage1aTargets, Stage1bRegisterDumpReport,
+    SysfsRoot,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -38,8 +40,8 @@ pub enum ExtendedCommand {
         raw_out: Option<PathBuf>,
         confirm_write: bool,
         allow_hid_reset: bool,
-        allow_split_cs: bool,
         single_frame: bool,
+        overwrite: bool,
         timeout_ms: u64,
         no_smooth: bool,
     },
@@ -50,7 +52,6 @@ pub enum ExtendedCommand {
         store_dir: Option<PathBuf>,
         confirm_write: bool,
         allow_hid_reset: bool,
-        allow_split_cs: bool,
     },
     VerifyHw {
         user: String,
@@ -58,7 +59,6 @@ pub enum ExtendedCommand {
         store_dir: Option<PathBuf>,
         confirm_write: bool,
         allow_hid_reset: bool,
-        allow_split_cs: bool,
         min_inliers: usize,
     },
     InspectPgm {
@@ -99,10 +99,10 @@ pub fn extended_usage_text() -> &'static str {
        elan7001-cli probe-version\n    \
        elan7001-cli probe-reg <0x00..0x3F> [--allow-unverified]\n    \
        elan7001-cli dump-regs [--include-unverified-0x00-0x3f]\n\n\
-     STATE-CHANGING HARDWARE OPERATIONS (require --confirm-hardware-write):\n    \
-       elan7001-cli capture-raw --out <img.pgm> [--raw-out <frame.bin>] [--single-frame] --confirm-hardware-write [--allow-hid-reset] [--allow-split-cs] [--timeout-ms 5000] [--no-smooth]\n    \
-       elan7001-cli enroll --user <user> --finger <finger> [--samples 5] [--store <dir>] --confirm-hardware-write [--allow-hid-reset] [--allow-split-cs]\n    \
-       elan7001-cli verify --user <user> --finger <finger> [--store <dir>] [--min-inliers 8] --confirm-hardware-write [--allow-hid-reset] [--allow-split-cs]\n\n\
+     STATE-CHANGING HARDWARE OPERATIONS (require --confirm-hardware-write & spidev.bufsiz >= 16640):\n    \
+       elan7001-cli capture-raw --out <img.pgm> [--raw-out <frame.bin>] [--single-frame] [--overwrite] --confirm-hardware-write [--allow-hid-reset] [--timeout-ms 5000] [--no-smooth]\n    \
+       elan7001-cli enroll --user <user> --finger <finger> [--samples 5] [--store <dir>] --confirm-hardware-write [--allow-hid-reset]\n    \
+       elan7001-cli verify --user <user> --finger <finger> [--store <dir>] [--min-inliers 8] --confirm-hardware-write [--allow-hid-reset]\n\n\
      OFFLINE PGM & TEMPLATE MANAGEMENT (no hardware access):\n    \
        elan7001-cli inspect-pgm <img.pgm>\n    \
        elan7001-cli enroll-pgm <user> <finger> [--store <dir>] <img1.pgm> [img2.pgm ...]\n    \
@@ -201,8 +201,8 @@ fn parse_capture_raw(args: &[String]) -> Result<ExtendedCommand, String> {
     let mut raw_out: Option<PathBuf> = None;
     let mut confirm_write = false;
     let mut allow_hid_reset = false;
-    let mut allow_split_cs = false;
     let mut single_frame = false;
+    let mut overwrite = false;
     let mut no_smooth = false;
     let mut timeout_ms = 5000u64;
 
@@ -213,8 +213,11 @@ fn parse_capture_raw(args: &[String]) -> Result<ExtendedCommand, String> {
             "--raw-out" => raw_out = Some(PathBuf::from(take_opt_val(args, &mut i, "--raw-out")?)),
             "--confirm-hardware-write" => confirm_write = true,
             "--allow-hid-reset" => allow_hid_reset = true,
-            "--allow-split-cs" => allow_split_cs = true,
+            "--allow-split-cs" => {
+                return Err("--allow-split-cs is disabled for hardware capture: eFSA80SC requires a single continuous CS transfer (raise spidev.bufsiz >= 16640)".to_string());
+            }
             "--single-frame" => single_frame = true,
+            "--overwrite" => overwrite = true,
             "--no-smooth" => no_smooth = true,
             "--timeout-ms" => {
                 timeout_ms = take_opt_val(args, &mut i, "--timeout-ms")?
@@ -232,8 +235,8 @@ fn parse_capture_raw(args: &[String]) -> Result<ExtendedCommand, String> {
         raw_out,
         confirm_write,
         allow_hid_reset,
-        allow_split_cs,
         single_frame,
+        overwrite,
         timeout_ms,
         no_smooth,
     })
@@ -246,7 +249,6 @@ fn parse_enroll_hw(args: &[String]) -> Result<ExtendedCommand, String> {
     let mut store_dir: Option<PathBuf> = None;
     let mut confirm_write = false;
     let mut allow_hid_reset = false;
-    let mut allow_split_cs = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -261,7 +263,9 @@ fn parse_enroll_hw(args: &[String]) -> Result<ExtendedCommand, String> {
             "--store" => store_dir = Some(PathBuf::from(take_opt_val(args, &mut i, "--store")?)),
             "--confirm-hardware-write" => confirm_write = true,
             "--allow-hid-reset" => allow_hid_reset = true,
-            "--allow-split-cs" => allow_split_cs = true,
+            "--allow-split-cs" => {
+                return Err("--allow-split-cs is disabled for hardware enroll: single-CS spidev.bufsiz >= 16640 required".to_string());
+            }
             other => return Err(format!("unknown flag for enroll: '{other}'")),
         }
         i += 1;
@@ -274,7 +278,6 @@ fn parse_enroll_hw(args: &[String]) -> Result<ExtendedCommand, String> {
         store_dir,
         confirm_write,
         allow_hid_reset,
-        allow_split_cs,
     })
 }
 
@@ -284,7 +287,6 @@ fn parse_verify_hw(args: &[String]) -> Result<ExtendedCommand, String> {
     let mut store_dir: Option<PathBuf> = None;
     let mut confirm_write = false;
     let mut allow_hid_reset = false;
-    let mut allow_split_cs = false;
     let mut min_inliers = MatcherConfig::default().min_inliers;
 
     let mut i = 0;
@@ -295,7 +297,9 @@ fn parse_verify_hw(args: &[String]) -> Result<ExtendedCommand, String> {
             "--store" => store_dir = Some(PathBuf::from(take_opt_val(args, &mut i, "--store")?)),
             "--confirm-hardware-write" => confirm_write = true,
             "--allow-hid-reset" => allow_hid_reset = true,
-            "--allow-split-cs" => allow_split_cs = true,
+            "--allow-split-cs" => {
+                return Err("--allow-split-cs is disabled for hardware verify: single-CS spidev.bufsiz >= 16640 required".to_string());
+            }
             "--min-inliers" => {
                 min_inliers = take_opt_val(args, &mut i, "--min-inliers")?
                     .parse()
@@ -312,7 +316,6 @@ fn parse_verify_hw(args: &[String]) -> Result<ExtendedCommand, String> {
         store_dir,
         confirm_write,
         allow_hid_reset,
-        allow_split_cs,
         min_inliers,
     })
 }
@@ -544,9 +547,47 @@ fn require_hardware_write_confirmation(confirm: bool, action: &str) -> Result<()
     Err(ExitCode::from(2))
 }
 
+fn validate_output_target(path: &Path, overwrite: bool) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() && !parent.is_dir() {
+            return Err(format!(
+                "output directory does not exist: '{}'",
+                parent.display()
+            ));
+        }
+    }
+    if !overwrite && fs::symlink_metadata(path).is_ok() {
+        return Err(format!(
+            "refusing to overwrite existing file '{}' (pass --overwrite explicitly to replace)",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn print_hw_spi_stats_delta(stats_before: Option<&SpiStatisticsSnapshot>) {
+    let Some(before) = stats_before else {
+        return;
+    };
+    let sysfs = SysfsRoot::default();
+    let targets = Stage1aTargets::default();
+    if let Ok(after) = sysfs.read_spi_statistics(&targets.expected_spi_device) {
+        let delta = before.diff(&after);
+        println!(
+            "SPI statistics delta: messages=+{}, transfers=+{}, bytes=+{} (tx=+{}/rx=+{}), errors=+{}, timedout=+{}",
+            delta.messages,
+            delta.transfers,
+            delta.bytes,
+            delta.bytes_tx,
+            delta.bytes_rx,
+            delta.errors,
+            delta.timedout,
+        );
+    }
+}
+
 fn open_calibrated_session(
     allow_hid_reset: bool,
-    allow_split_cs: bool,
     smooth: bool,
 ) -> Result<
     (
@@ -565,25 +606,32 @@ fn open_calibrated_session(
             &targets.expected_acpi_hid,
         )
         .map_err(|e| format!("sysfs preflight failed: {e}"))?;
+    if spi_sysfs.driver.as_deref() != Some("spidev") {
+        return Err(format!(
+            "SPI device '{}' is bound to '{}', expected 'spidev'",
+            spi_sysfs.resolved_spi_name,
+            spi_sysfs.driver.as_deref().unwrap_or("<none>")
+        ));
+    }
     let bufsiz = spi_sysfs
         .spidev_bufsiz
         .ok_or_else(|| "spidev.bufsiz is unavailable in sysfs".to_string())?;
 
-    let mut spi = LinuxSpiTransport::open(
-        &targets.spidev_path,
-        bufsiz,
-        SpiTransferOptions {
-            allow_split_cs_fallback: allow_split_cs,
-        },
-    )
-    .map_err(|e| format!("open spidev failed: {e}"))?;
-
-    if !allow_split_cs && bufsiz < EFSA80SC_RAW_FRAME_BYTES {
+    if bufsiz < EFSA80SC_RAW_FRAME_BYTES {
         return Err(format!(
             "spidev.bufsiz is {bufsiz}, need >= {EFSA80SC_RAW_FRAME_BYTES} bytes for single-CS eFSA80SC frame reads. \
              Run: `sudo modprobe -r spidev && sudo modprobe spidev bufsiz=32768`"
         ));
     }
+
+    let mut spi = LinuxSpiTransport::open(
+        &targets.spidev_path,
+        bufsiz,
+        SpiTransferOptions {
+            allow_split_cs_fallback: false,
+        },
+    )
+    .map_err(|e| format!("open spidev failed: {e}"))?;
 
     let cfg = CaptureConfig {
         perform_hid_reset: allow_hid_reset,
@@ -612,8 +660,8 @@ pub struct CaptureRawOptions<'a> {
     pub raw_out: Option<&'a Path>,
     pub confirm_write: bool,
     pub allow_hid_reset: bool,
-    pub allow_split_cs: bool,
     pub single_frame: bool,
+    pub overwrite: bool,
     pub timeout_ms: u64,
     pub no_smooth: bool,
 }
@@ -623,22 +671,38 @@ pub fn run_capture_raw(opts: &CaptureRawOptions<'_>) -> ExitCode {
         return code;
     }
 
-    let (mut spi, cfg, cal) =
-        match open_calibrated_session(opts.allow_hid_reset, opts.allow_split_cs, !opts.no_smooth) {
-            Ok(res) => res,
-            Err(msg) => {
-                eprintln!("error: {msg}");
-                return ExitCode::from(1);
-            }
-        };
+    if let Err(msg) = validate_output_target(opts.out_pgm, opts.overwrite) {
+        eprintln!("error: {msg}");
+        return ExitCode::from(2);
+    }
+    if let Some(raw_path) = opts.raw_out {
+        if let Err(msg) = validate_output_target(raw_path, opts.overwrite) {
+            eprintln!("error: {msg}");
+            return ExitCode::from(2);
+        }
+    }
+
+    let stats_before = SysfsRoot::default()
+        .read_spi_statistics(&Stage1aTargets::default().expected_spi_device)
+        .ok();
+
+    let (mut spi, cfg, cal) = match open_calibrated_session(opts.allow_hid_reset, !opts.no_smooth) {
+        Ok(res) => res,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            print_hw_spi_stats_delta(stats_before.as_ref());
+            return ExitCode::from(1);
+        }
+    };
 
     println!(
-        "Sensor calibrated: identity=0x{:02X} ({}x{}), init_status=0x{:02X}, post_reset=0x{:02X}, gdac=0x{:03X} (iters={}, mean={})",
+        "Sensor calibrated: identity=0x{:02X} ({}x{}), init_status=0x{:02X}, post_reset=0x{:02X}, hid_reset={}, gdac=0x{:03X} (iters={}, mean={})",
         cal.identity.sensor_id,
         cal.identity.width,
         cal.identity.height,
         cal.initial_status,
         cal.post_reset_status,
+        cal.hid_reset_issued,
         cal.gdac_final,
         cal.gdac_iterations,
         cal.gdac_mean
@@ -657,8 +721,11 @@ pub fn run_capture_raw(opts: &CaptureRawOptions<'_>) -> ExitCode {
         match session.capture_and_process_frame(&cfg, Some(&cal.background_frame)) {
             Ok((raw, processed, presence, stats)) => {
                 if opts.single_frame || presence == FingerPresence::Fingerprint {
-                    if let Err(err) = write_pgm_p5(opts.out_pgm, &processed) {
+                    if let Err(err) =
+                        write_pgm_p5_with_policy(opts.out_pgm, &processed, opts.overwrite)
+                    {
                         eprintln!("error: failed to write '{}': {err}", opts.out_pgm.display());
+                        print_hw_spi_stats_delta(stats_before.as_ref());
                         return ExitCode::from(1);
                     }
                     if let Some(raw_path) = opts.raw_out {
@@ -666,8 +733,10 @@ pub fn run_capture_raw(opts: &CaptureRawOptions<'_>) -> ExitCode {
                         for px in &raw.pixels {
                             bytes.extend_from_slice(&px.to_le_bytes());
                         }
-                        if let Err(err) = fs::write(raw_path, bytes) {
+                        if let Err(err) = write_bytes_with_policy(raw_path, &bytes, opts.overwrite)
+                        {
                             eprintln!("error: failed to write '{}': {err}", raw_path.display());
+                            print_hw_spi_stats_delta(stats_before.as_ref());
                             return ExitCode::from(1);
                         }
                     }
@@ -681,6 +750,7 @@ pub fn run_capture_raw(opts: &CaptureRawOptions<'_>) -> ExitCode {
                         stats.stddev_sq,
                         stats.mean_valid
                     );
+                    print_hw_spi_stats_delta(stats_before.as_ref());
                     return ExitCode::SUCCESS;
                 }
                 if Instant::now() >= deadline {
@@ -690,12 +760,14 @@ pub fn run_capture_raw(opts: &CaptureRawOptions<'_>) -> ExitCode {
                         stats.stddev_sq,
                         stats.invalid_percent
                     );
+                    print_hw_spi_stats_delta(stats_before.as_ref());
                     return ExitCode::from(1);
                 }
                 std::thread::sleep(Duration::from_millis(80));
             }
             Err(err) => {
                 eprintln!("error: frame capture failed: {err}");
+                print_hw_spi_stats_delta(stats_before.as_ref());
                 return ExitCode::from(1);
             }
         }
@@ -709,13 +781,12 @@ pub fn run_enroll_hw(
     store_dir: Option<&Path>,
     confirm_write: bool,
     allow_hid_reset: bool,
-    allow_split_cs: bool,
 ) -> ExitCode {
     if let Err(code) = require_hardware_write_confirmation(confirm_write, "enroll") {
         return code;
     }
 
-    let (mut spi, cfg, cal) = match open_calibrated_session(allow_hid_reset, allow_split_cs, true) {
+    let (mut spi, cfg, cal) = match open_calibrated_session(allow_hid_reset, true) {
         Ok(res) => res,
         Err(msg) => {
             eprintln!("error: {msg}");
@@ -786,7 +857,6 @@ pub fn run_verify_hw(
     store_dir: Option<&Path>,
     confirm_write: bool,
     allow_hid_reset: bool,
-    allow_split_cs: bool,
     min_inliers: usize,
 ) -> ExitCode {
     if let Err(code) = require_hardware_write_confirmation(confirm_write, "verify") {
@@ -806,7 +876,7 @@ pub fn run_verify_hw(
         }
     };
 
-    let (mut spi, cfg, cal) = match open_calibrated_session(allow_hid_reset, allow_split_cs, true) {
+    let (mut spi, cfg, cal) = match open_calibrated_session(allow_hid_reset, true) {
         Ok(res) => res,
         Err(msg) => {
             eprintln!("error: {msg}");
@@ -1085,13 +1155,14 @@ mod tests {
                 pixels[y * 80 + x] = (128.0 + 95.0 * signal).clamp(0.0, 255.0) as u8;
             }
         }
-        write_pgm_p5(
+        write_pgm_p5_with_policy(
             path,
             &ProcessedFrame {
                 width: 80,
                 height: 80,
                 pixels,
             },
+            true,
         )
         .unwrap();
     }
@@ -1132,16 +1203,47 @@ mod tests {
             cap,
             ExtendedCommand::CaptureRaw {
                 confirm_write: false,
+                allow_hid_reset: false,
                 single_frame: true,
+                overwrite: false,
                 ..
             }
         ));
+        assert!(parse_extended_args(&[
+            "capture-raw".into(),
+            "--out".into(),
+            "test.pgm".into(),
+            "--allow-split-cs".into(),
+        ])
+        .is_err());
     }
 
     #[test]
-    fn hardware_write_confirmation_gate_blocks_without_flag() {
+    fn hardware_write_confirmation_gate_and_no_clobber_preflight_block_unsafe_runs() {
         assert!(require_hardware_write_confirmation(false, "capture-raw").is_err());
         assert!(require_hardware_write_confirmation(true, "capture-raw").is_ok());
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let existing = std::env::temp_dir().join(format!("elan7001-existing-{nanos}.pgm"));
+        fs::write(&existing, b"keep-me").unwrap();
+
+        let code = run_capture_raw(&CaptureRawOptions {
+            out_pgm: &existing,
+            raw_out: None,
+            confirm_write: true,
+            allow_hid_reset: false,
+            single_frame: true,
+            overwrite: false,
+            timeout_ms: 5000,
+            no_smooth: false,
+        });
+        assert_eq!(code, ExitCode::from(2));
+        assert_eq!(fs::read(&existing).unwrap(), b"keep-me");
+        assert!(validate_output_target(&existing, true).is_ok());
+        let _ = fs::remove_file(&existing);
     }
 
     #[test]
