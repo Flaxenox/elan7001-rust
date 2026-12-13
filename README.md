@@ -2,8 +2,8 @@
 
 Independent userspace Linux fingerprint driver in **Rust** for the **ELAN7001** SPI fingerprint sensor (targeted on the **ASUS VivoBook X415EA**), without depending on `libfprint` or `fprintd`.
 
-> **Development Status:** **Phase 1A — Privileged Zero-Traffic Hardware Diagnostics Complete**  
-> The modular 5-crate Rust workspace builds cleanly, passes `cargo test --workspace` (15 unit tests), `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo fmt --all -- --check`. Privileged `elan7001-cli diagnose` hardware-confirmed `SPI mode 0`, `8 bits/word`, `MSB-first`, `12,000,000 Hz`, `spidev.bufsiz=4096`, `HIDIOCGRAWINFO 0018:04F3:3128`, `384`-byte HID descriptor (`7` collections, `26` fields, Feature Report `0x0E`), and `zero_traffic=true` (`+0` messages, `+0` transfers, `+0` bytes). Awaiting explicit approval for the Stage 1B read-only SPI probe.
+> **Development Status:** **Phase 1B (Phase 1 Gate) — `0x03` Status Probe Implemented (Awaiting Execution)**  
+> Stage 1A zero-traffic diagnostics are complete and verified (`SPI mode 0`, `8 bits/word`, `MSB-first`, `12,000,000 Hz`, `spidev.bufsiz=4096`, `HIDIOCGRAWINFO 0018:04F3:3128`, `384`-byte HID descriptor with Feature Report `0x0E`, `zero_traffic=true`). Stage 1B Phase 1 adds the gated `elan7001-cli probe-status` (`0x03` ONLY via `SPI_IOC_MESSAGE(2)`), keeping `0x08`, `0x09`, `0x0A`, and register reads disabled until the user runs the first status probe.
 
 ---
 
@@ -38,18 +38,21 @@ See [docs/HARDWARE.md](docs/HARDWARE.md) for full sysfs, HID descriptor, and SPI
 
 ---
 
-## Stage 1A Diagnostic Usage & Safety Boundaries
+## Diagnostic Usage & Safety Boundaries
 
+### Stage 1A (Zero-Traffic)
 ```bash
 cargo run --release -p elan7001-cli -- diagnose
 ```
+- Opens `/dev/spidev0.0` and `/dev/hidraw5` strictly `O_RDONLY`, invokes only `SPI_IOC_RD_*` and `HIDIOCG*` ioctls, and verifies `zero_traffic=true` via before/after SPI statistics.
 
-Stage 1A enforces strict zero-traffic safety boundaries:
-- Opens `/dev/spidev0.0` and `/dev/hidraw5` strictly `O_RDONLY` (never `O_RDWR`).
-- Queries only read-only ioctls (`SPI_IOC_RD_MODE32`, `SPI_IOC_RD_BITS_PER_WORD`, `SPI_IOC_RD_LSB_FIRST`, `SPI_IOC_RD_MAX_SPEED_HZ`, `HIDIOCGRAWINFO`, `HIDIOCGRDESCSIZE`, `HIDIOCGRDESC`).
-- Never defines or invokes `SPI_IOC_MESSAGE`, `HIDIOCSFEATURE`, SPI writes, resets, calibration, or image capture.
-- Snapshots `/sys/bus/spi/devices/spi-ELAN7001:00/statistics/` before and after inspection to verify `zero_traffic=true`.
-- Reports `PermissionDenied` explicitly without escalating privileges.
+### Stage 1B Phase 1 (`0x03` Status Probe Only — Requires User Authorization)
+```bash
+sudo cargo run --release -p elan7001-cli -- probe-status
+```
+- Executes **only** `Stage1bPhase1Command::ReadSpiStatus` (`0x03`) via a single `SPI_IOC_MESSAGE(2)` (`TX [0x03, 0xFF]`, `RX 1 byte`, `cs_change=0`).
+- Verifies preflight topology (`spi-ELAN7001:00`, `driver=spidev`, `mode=0`, `8 bpw`, `max_speed_hz > 0`, `bufsiz >= 2`), kernel transfer byte count (`3`), and exact statistics delta (`+1` message, `+2` transfers, `+3` bytes, `0` errors, `0` timeouts).
+- All other opcodes (`0x08`, `0x09`, `0x0A`, `reg | 0x40`, resets, calibration, page select, capture, `HIDIOCSFEATURE`) remain disabled.
 
 ---
 

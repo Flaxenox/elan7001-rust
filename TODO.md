@@ -18,9 +18,11 @@
 - [x] Commit (`feat: add zero-traffic hardware diagnostics`) and push Milestone 1A.
 - [x] Run privileged Stage 1A `diagnose` and hardware-confirm `SPI_IOC_RD_*` (`mode=0, 8bpw, MSB-first, 12 MHz`), `HIDIOCGRAWINFO` (`0018:04F3:3128`), `384`-byte HID descriptor (`0x0E`), and `zero_traffic=true`.
 
-## Phase 1B: Read-Only SPI Sensor Probe (Next — Wait for Explicit Approval)
+## Phase 1B: Read-Only SPI Sensor Probe (Incremental Gate Active)
+- [x] **Phase 1 (Implemented — Awaiting User Execution):** Implement gated `0x03` SPI status probe (`elan7001-cli probe-status`) via `SPI_IOC_MESSAGE(2)` with preflight validation, byte-count check, and `+1 message / +2 transfers` statistics verification (`0x08`, `0x09`, `0x0A`, `reg | 0x40` disabled).
+- [ ] Run user-authorized `0x03` status probe and record raw response byte in `docs/PROTOCOL.md`.
 - [ ] Inspect ACPI DSDT `_CRS` for `\_SB_.PC00.SPI0.FPRT` (read-only) to check for any GPIO resources.
-- [ ] Implement strictly read-only SPI sensor identification probe (`0x03` status, `0x08` height, `0x09` width, `0x0A` version, read-only register dump `0x00..0x3F` using `reg | 0x40` with NO register writes, NO `0x31` swreset, and NO HID reset first).
+- [ ] **Phase 2 (Gated on Phase 1 results):** Enable `0x08`, `0x09`, `0x0A`, and read-only `0x00..=0x3F` register dump (`reg | 0x40`) with NO register writes, NO `0x31` swreset, and NO HID reset.
 - [ ] Update `docs/PROTOCOL.md`, `docs/HARDWARE.md`, `KNOWN_ISSUES.md`, and `CHANGELOG.md` with observed diagnostic outputs.
 
 ## Phase 2: Controlled Reset & Calibration Verification

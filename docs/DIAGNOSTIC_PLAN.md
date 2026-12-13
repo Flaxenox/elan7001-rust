@@ -48,9 +48,18 @@ Implemented in `elan7001-transport` (`sysfs`, `spidev`, `hidraw`, `hid_descripto
 
 ---
 
-## Stage 1B — Proposed Strictly Read-Only SPI Sensor Probe (`elan7001-cli probe` — Awaiting Approval)
+## Stage 1B — Gated Read-Only SPI Sensor Probe (`elan7001-cli probe-status`)
 
 Stage 1A hardware-confirmed `SPI mode 0`, `8 bits/word`, `MSB-first`, `12,000,000 Hz`, and `spidev.bufsiz = 4096`. Because every Stage 1B command uses at most `3` bytes (`<= 4096` with >1300x headroom), Stage 1B requires **no** `spidev.bufsiz` change and **no** chunk splitting.
+
+### Current Implementation Status: Phase 1 Gate Ready (Not Executed)
+- **Implemented:** `elan7001-cli probe-status` (`Stage1bPhase1Command::ReadSpiStatus` only).
+- **Disabled:** `0x08` (height), `0x09` (width), `0x0A` (version), and `reg | 0x40` (`0x00..=0x3F`) are NOT implemented or dispatchable yet.
+- **Safety Guarantees:**
+  - `tx[0]` is checked to equal `0x03`; non-`0x03` opcodes fail with `SafetyCheckFailed`.
+  - Uses a single `SPI_IOC_MESSAGE(2)` ioctl (`xfer[0]` TX `[0x03, 0xFF]` with `cs_change = 0`, `xfer[1]` RX `1` byte with `cs_change = 0`).
+  - Preflight verifies `spi-ELAN7001:00`, `driver == "spidev"`, `mode == 0`, `bits_per_word == 8`, `max_speed_hz > 0`, and `bufsiz >= 2`.
+  - Postflight verifies kernel byte return (`3`) and exact statistics delta (`+1` message, `+2` transfers, `+3` bytes, `+2` TX, `+1` RX, `0` errors, `0` timedout).
 
 ### Framing & Chip-Select Guarantees (Source-Code-Derived)
 - Each probe command uses a single `SPI_IOC_MESSAGE(2)` ioctl (`xfer[0]` TX with `cs_change = 0`, `xfer[1]` RX with `cs_change = 0`), leaving `speed_hz = 0` and `bits_per_word = 0` to inherit the verified `12 MHz` / `8`-bit kernel setup.

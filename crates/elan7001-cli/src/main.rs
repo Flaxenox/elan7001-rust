@@ -1,21 +1,23 @@
 //! CLI entry point for `elan7001-rust`.
 //!
-//! Stage 1A implements only the zero-traffic `diagnose` subcommand.
+//! Stage 1A implements zero-traffic `diagnose`. Stage 1B Phase 1 adds the
+//! strictly gated `probe-status` (`0x03` SPI status read ONLY).
 
 #![forbid(unsafe_code)]
 
 use std::fmt::Write as _;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use elan7001_protocol::{
-    VerificationLevel, EXPECTED_ACPI_HID, EXPECTED_HIDRAW_DEV_NODE, EXPECTED_SPIDEV_DEV_NODE,
-    EXPECTED_SPI_DEVICE_NAME, EXPECTED_TOUCHPAD_PID, EXPECTED_TOUCHPAD_VID,
-    SOURCE_HID_RESET_REPORT_COUNT, SOURCE_HID_RESET_REPORT_ID, SOURCE_MIN_HV_SPIDEV_BUFSIZ,
-    SOURCE_VENDOR_USAGE_PAGE,
+    Stage1bPhase1Command, VerificationLevel, EXPECTED_ACPI_HID, EXPECTED_HIDRAW_DEV_NODE,
+    EXPECTED_SPIDEV_DEV_NODE, EXPECTED_SPI_DEVICE_NAME, EXPECTED_TOUCHPAD_PID,
+    EXPECTED_TOUCHPAD_VID, SOURCE_HID_RESET_REPORT_COUNT, SOURCE_HID_RESET_REPORT_ID,
+    SOURCE_MIN_HV_SPIDEV_BUFSIZ, SOURCE_VENDOR_USAGE_PAGE,
 };
 use elan7001_transport::{
-    run_stage1a_diagnose, LinuxHidrawProbe, LinuxSpidevProbe, Stage1aReport, Stage1aTargets,
-    SysfsRoot,
+    run_stage1a_diagnose, run_stage1b_status_probe, LinuxHidrawProbe, LinuxSpiStatusProbe,
+    LinuxSpidevProbe, Stage1aReport, Stage1aTargets, Stage1bStatusReport, SysfsRoot,
 };
 
 fn main() -> ExitCode {
@@ -31,6 +33,29 @@ fn main() -> ExitCode {
             print!("{}", format_stage1a_report(&report));
             ExitCode::SUCCESS
         }
+        Ok(CliCommand::ProbeStatus) => {
+            let cmd = Stage1bPhase1Command::ReadSpiStatus;
+            match run_stage1b_status_probe(
+                &SysfsRoot::default(),
+                &Stage1aTargets::default(),
+                &LinuxSpiStatusProbe,
+                cmd.tx_bytes(),
+                Duration::from_millis(50),
+            ) {
+                Ok(report) => {
+                    print!("{}", format_stage1b_status_report(&report));
+                    if report.delta_verification.exact_match {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(1)
+                    }
+                }
+                Err(err) => {
+                    eprintln!("error: Stage 1B Phase 1 status probe failed: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         Ok(CliCommand::Help) => {
             println!("{}", usage_text());
             ExitCode::SUCCESS
@@ -45,6 +70,7 @@ fn main() -> ExitCode {
 #[derive(Debug, PartialEq, Eq)]
 enum CliCommand {
     Diagnose,
+    ProbeStatus,
     Help,
 }
 
@@ -52,15 +78,18 @@ fn parse_args(args: &[String]) -> Result<CliCommand, String> {
     match args {
         [] => Err("missing subcommand".to_string()),
         [arg] if arg == "diagnose" => Ok(CliCommand::Diagnose),
+        [arg] if arg == "probe-status" => Ok(CliCommand::ProbeStatus),
         [arg] if arg == "--help" || arg == "-h" || arg == "help" => Ok(CliCommand::Help),
         [other, ..] => Err(format!("unknown or unsupported argument '{other}'")),
     }
 }
 
 fn usage_text() -> &'static str {
-    "elan7001-cli (Stage 1A — Zero-Traffic Hardware Diagnostics)\n\n\
-     USAGE:\n    elan7001-cli diagnose\n    elan7001-cli --help\n\n\
-     SUBCOMMANDS:\n    diagnose    Inspect sysfs, spidev, and hidraw without sending SPI/HID traffic"
+    "elan7001-cli (Stage 1A / Stage 1B Phase 1)\n\n\
+     USAGE:\n    elan7001-cli diagnose\n    elan7001-cli probe-status\n    elan7001-cli --help\n\n\
+     SUBCOMMANDS:\n    \
+       diagnose      Zero-traffic sysfs, spidev, and hidraw inspection (Stage 1A)\n    \
+       probe-status  Gated 0x03 SPI status query ONLY via SPI_IOC_MESSAGE(2) (Stage 1B Phase 1)"
 }
 
 fn format_stage1a_report(report: &Stage1aReport) -> String {
@@ -457,12 +486,133 @@ fn format_stage1a_report(report: &Stage1aReport) -> String {
     out
 }
 
+fn format_stage1b_status_report(report: &Stage1bStatusReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "=== ELAN7001 Stage 1B Phase 1 Gated Status Probe (0x03 ONLY) ==="
+    );
+    let _ = writeln!(
+        out,
+        "Safety boundary: ONLY SPI_IOC_MESSAGE(2) 0x03 status read; 0x08/0x09/0x0A/reg/reset/calib/HID disabled.\n"
+    );
+
+    let _ = writeln!(out, "--- 1. Preflight Verification ---");
+    let _ = writeln!(
+        out,
+        "  [{}] Device node '{}' -> {} (driver={}, bufsiz={})",
+        VerificationLevel::HardwareConfirmed,
+        report.spidev_path.display(),
+        report.spi_sysfs.resolved_spi_name,
+        report.spi_sysfs.driver.as_deref().unwrap_or("<none>"),
+        report
+            .spi_sysfs
+            .spidev_bufsiz
+            .map(|b| b.to_string())
+            .unwrap_or_else(|| "<none>".to_string())
+    );
+    let _ = writeln!(
+        out,
+        "  [{}] Kernel SPI setup: mode={}, bits_per_word={}, lsb_first={}, max_speed_hz={}",
+        VerificationLevel::HardwareConfirmed,
+        report.transfer.preflight_config.mode_number(),
+        report.transfer.preflight_config.bits_per_word,
+        report.transfer.preflight_config.lsb_first,
+        report.transfer.preflight_config.max_speed_hz,
+    );
+
+    let _ = writeln!(out, "\n--- 2. Raw 0x03 Status Response ---");
+    let _ = writeln!(
+        out,
+        "  [{}] Framing: SPI_IOC_MESSAGE(2) TX=[0x03, 0xFF] (cs_change=0) -> RX 1 byte",
+        VerificationLevel::SourceCodeDerived
+    );
+    let _ = writeln!(
+        out,
+        "  [{}] Raw status byte: 0x{:02X} (binary 0b{:08b}, dec {})",
+        VerificationLevel::HardwareConfirmed,
+        report.transfer.raw_status,
+        report.transfer.raw_status,
+        report.transfer.raw_status
+    );
+    let _ = writeln!(
+        out,
+        "  [{}] Kernel bytes transferred: {} | elapsed: {:?}",
+        VerificationLevel::HardwareConfirmed,
+        report.transfer.bytes_transferred,
+        report.transfer.elapsed
+    );
+
+    let _ = writeln!(out, "\n--- 3. SPI Statistics Delta Verification ---");
+    let _ = writeln!(
+        out,
+        "  [{}] Before: messages={}, transfers={}, bytes={} (tx={}, rx={}), errors={}, timedout={}",
+        VerificationLevel::HardwareConfirmed,
+        report.stats_before.get("messages"),
+        report.stats_before.get("transfers"),
+        report.stats_before.get("bytes"),
+        report.stats_before.get("bytes_tx"),
+        report.stats_before.get("bytes_rx"),
+        report.stats_before.get("errors"),
+        report.stats_before.get("timedout"),
+    );
+    let _ = writeln!(
+        out,
+        "  [{}] After:  messages={}, transfers={}, bytes={} (tx={}, rx={}), errors={}, timedout={}",
+        VerificationLevel::HardwareConfirmed,
+        report.stats_after.get("messages"),
+        report.stats_after.get("transfers"),
+        report.stats_after.get("bytes"),
+        report.stats_after.get("bytes_tx"),
+        report.stats_after.get("bytes_rx"),
+        report.stats_after.get("errors"),
+        report.stats_after.get("timedout"),
+    );
+    let _ = writeln!(
+        out,
+        "  [{}] Delta:  messages=+{}, transfers=+{}, bytes=+{} (tx=+{}/rx=+{}), errors=+{}, timedout=+{}, exact_match={}",
+        VerificationLevel::HardwareConfirmed,
+        report.stats_delta.messages,
+        report.stats_delta.transfers,
+        report.stats_delta.bytes,
+        report.stats_delta.bytes_tx,
+        report.stats_delta.bytes_rx,
+        report.stats_delta.errors,
+        report.stats_delta.timedout,
+        report.delta_verification.exact_match,
+    );
+    if !report.delta_verification.mismatches.is_empty() {
+        let _ = writeln!(
+            out,
+            "  [{}] Delta mismatches: {}",
+            VerificationLevel::HardwareConfirmed,
+            report.delta_verification.mismatches.join("; ")
+        );
+    }
+    for warn in &report.warnings {
+        let _ = writeln!(
+            out,
+            "  [{}] Warning: {warn}",
+            VerificationLevel::HardwareConfirmed
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "\n  [{}] Note: bit meanings of 0x{:02X} remain unverified on this hardware until subsequent gated checks",
+        VerificationLevel::Unknown,
+        report.transfer.raw_status
+    );
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use elan7001_transport::{
         parse_hid_report_descriptor, HidSysfsMetadata, SpiStatisticsDelta, SpiStatisticsSnapshot,
-        SpiSysfsMetadata,
+        SpiSysfsMetadata, SpidevConfig, StatusDeltaVerification, StatusTransferResult,
     };
     use std::path::PathBuf;
 
@@ -471,6 +621,10 @@ mod tests {
         assert_eq!(
             parse_args(&["diagnose".to_string()]),
             Ok(CliCommand::Diagnose)
+        );
+        assert_eq!(
+            parse_args(&["probe-status".to_string()]),
+            Ok(CliCommand::ProbeStatus)
         );
         assert_eq!(parse_args(&["--help".to_string()]), Ok(CliCommand::Help));
         assert!(parse_args(&[]).is_err());
@@ -539,5 +693,61 @@ mod tests {
         assert!(rendered.contains("[UNKNOWN]"));
         assert!(rendered.contains("permission denied"));
         assert!(rendered.contains("zero_traffic=true"));
+    }
+
+    #[test]
+    fn formats_stage1b_status_report_with_raw_byte_and_delta() {
+        let report = Stage1bStatusReport {
+            spidev_path: PathBuf::from("/dev/spidev0.0"),
+            spi_sysfs: SpiSysfsMetadata {
+                spidev_name: "spidev0.0".to_string(),
+                resolved_spi_name: "spi-ELAN7001:00".to_string(),
+                resolved_spi_path: PathBuf::from("/sys/devices/spi-ELAN7001:00"),
+                driver: Some("spidev".to_string()),
+                modalias: Some("acpi:ELAN7001:".to_string()),
+                driver_override: Some("spidev".to_string()),
+                spidev_bufsiz: Some(4096),
+                acpi: None,
+                controller_uevent: Default::default(),
+            },
+            stats_before: SpiStatisticsSnapshot::default(),
+            transfer: StatusTransferResult {
+                raw_status: 0x81,
+                bytes_transferred: 3,
+                elapsed: Duration::from_micros(95),
+                preflight_config: SpidevConfig {
+                    mode32: 0,
+                    bits_per_word: 8,
+                    lsb_first: false,
+                    max_speed_hz: 12_000_000,
+                },
+            },
+            stats_after: SpiStatisticsSnapshot::default(),
+            stats_delta: SpiStatisticsDelta {
+                messages: 1,
+                transfers: 2,
+                bytes: 3,
+                bytes_tx: 2,
+                bytes_rx: 1,
+                errors: 0,
+                timedout: 0,
+                non_zero_deltas: Default::default(),
+            },
+            delta_verification: StatusDeltaVerification {
+                expected_messages: 1,
+                expected_transfers: 2,
+                expected_bytes: 3,
+                expected_tx: 2,
+                expected_rx: 1,
+                exact_match: true,
+                mismatches: Vec::new(),
+            },
+            warnings: Vec::new(),
+        };
+
+        let rendered = format_stage1b_status_report(&report);
+        assert!(rendered.contains("0x81 (binary 0b10000001, dec 129)"));
+        assert!(rendered.contains("messages=+1, transfers=+2, bytes=+3 (tx=+2/rx=+1)"));
+        assert!(rendered.contains("exact_match=true"));
     }
 }

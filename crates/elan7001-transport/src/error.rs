@@ -2,18 +2,28 @@ use std::fmt;
 use std::io;
 use std::path::PathBuf;
 
-/// Errors returned by the Stage 1A zero-traffic transport layer.
+/// Errors returned by the `elan7001-transport` layer.
 #[derive(Debug)]
 pub enum TransportError {
     /// Opening or querying a device node failed due to insufficient OS permissions.
     PermissionDenied { path: PathBuf, operation: String },
     /// Expected device node or sysfs entry does not exist.
     NotFound { path: PathBuf },
+    /// Kernel SPI transfer or operation timed out.
+    TimedOut { path: PathBuf, operation: String },
     /// Resolved sysfs target does not match the expected hardware device.
     UnexpectedTarget {
         path: PathBuf,
         expected: String,
         actual: String,
+    },
+    /// Preflight safety invariant failed before issuing an ioctl.
+    SafetyCheckFailed { detail: String },
+    /// Kernel SPI ioctl returned an unexpected transferred byte count.
+    TransferLengthMismatch {
+        path: PathBuf,
+        expected: usize,
+        actual: usize,
     },
     /// Failed to parse sysfs text or binary descriptor bytes.
     ParseError { context: String, detail: String },
@@ -23,7 +33,7 @@ pub enum TransportError {
 
 impl TransportError {
     /// Constructs a `TransportError` from an `std::io::Error`, preserving
-    /// explicit `PermissionDenied` and `NotFound` classifications.
+    /// explicit `PermissionDenied`, `NotFound`, and `TimedOut` classifications.
     pub fn from_io(path: impl Into<PathBuf>, operation: impl Into<String>, err: io::Error) -> Self {
         let path = path.into();
         match err.kind() {
@@ -32,6 +42,10 @@ impl TransportError {
                 operation: operation.into(),
             },
             io::ErrorKind::NotFound => Self::NotFound { path },
+            io::ErrorKind::TimedOut => Self::TimedOut {
+                path,
+                operation: operation.into(),
+            },
             _ => Self::Io { path, source: err },
         }
     }
@@ -46,6 +60,9 @@ impl fmt::Display for TransportError {
                 path.display()
             ),
             Self::NotFound { path } => write!(f, "path not found: '{}'", path.display()),
+            Self::TimedOut { path, operation } => {
+                write!(f, "timed out while {operation} on '{}'", path.display())
+            }
             Self::UnexpectedTarget {
                 path,
                 expected,
@@ -53,6 +70,18 @@ impl fmt::Display for TransportError {
             } => write!(
                 f,
                 "unexpected sysfs target at '{}': expected '{expected}', got '{actual}'",
+                path.display()
+            ),
+            Self::SafetyCheckFailed { detail } => {
+                write!(f, "preflight safety check failed: {detail}")
+            }
+            Self::TransferLengthMismatch {
+                path,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "SPI transfer length mismatch on '{}': expected {expected} bytes, kernel reported {actual}",
                 path.display()
             ),
             Self::ParseError { context, detail } => {

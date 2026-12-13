@@ -7,6 +7,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Stage 1B Phase 1 gated `0x03` SPI status probe infrastructure (`probe-status` subcommand, not yet executed on hardware):
+  - `Stage1bPhase1Command::ReadSpiStatus` in `elan7001-protocol` (single-variant enum; `0x08`, `0x09`, `0x0A`, `reg | 0x40`, and mutating opcodes remain disabled).
+  - `SpiIocTransfer`, `spi_ioc_message()`, `SpiStatusProbe` / `LinuxSpiStatusProbe`, and `run_stage1b_status_probe()` in `elan7001-transport` using `SPI_IOC_MESSAGE(2)` (`TX [0x03, 0xFF]`, `RX 1 byte`, `cs_change = 0`), preflight validation, byte-count validation, and exact `+1 message, +2 transfers, +3 bytes` statistics delta verification.
+  - Mocked unit tests for `SPI_IOC_MESSAGE` encoding, `0x03` opcode guard, exact delta pass/mismatch detection, slow transfer warnings, wrong-driver preflight rejection, `TimedOut` propagation, and `probe-status` CLI formatting.
 - 5-crate Rust workspace scaffolding (`elan7001-transport`, `elan7001-protocol`, `elan7001-capture`, `elan7001-matcher`, `elan7001-cli`).
 - Stage 1A zero-traffic diagnostics (`cargo run --release -p elan7001-cli -- diagnose`):
   - Sysfs SPI/ACPI/PCI and `hidraw` topology verification + SPI statistics before/after delta check.

@@ -1,14 +1,15 @@
 //! Linux userspace SPI (`spidev`), HID (`hidraw`), and `sysfs` transport layer.
 //!
-//! Stage 1A strictly prohibits `SPI_IOC_MESSAGE`, `HIDIOCSFEATURE`, and write
-//! operations. Only read-only `sysfs` inspection and `SPI_IOC_RD_*` /
-//! `HIDIOCG*` ioctls are implemented.
+//! Stage 1A implements zero-traffic `sysfs` inspection and `SPI_IOC_RD_*` /
+//! `HIDIOCG*` ioctls. Stage 1B Phase 1 adds the gated `0x03` SPI status probe
+//! (`SPI_IOC_MESSAGE(2)`), with all other opcodes and HID writes disabled.
 
 pub mod diagnose;
 pub mod error;
 pub mod hid_descriptor;
 pub mod hidraw;
 mod ioctl_raw;
+pub mod probe;
 pub mod spidev;
 pub mod sysfs;
 
@@ -19,7 +20,11 @@ pub use hid_descriptor::{
     ParsedHidDescriptor, VendorFeatureMatch,
 };
 pub use hidraw::{HidrawDeviceDetails, HidrawProbe, LinuxHidrawProbe};
-pub use spidev::{LinuxSpidevProbe, SpidevConfig, SpidevConfigProbe};
+pub use probe::{run_stage1b_status_probe, Stage1bStatusReport, StatusDeltaVerification};
+pub use spidev::{
+    spi_ioc_message, LinuxSpiStatusProbe, LinuxSpidevProbe, SpiIocTransfer, SpiStatusProbe,
+    SpidevConfig, SpidevConfigProbe, StatusTransferResult,
+};
 pub use sysfs::{
     AcpiDeviceMetadata, HidSysfsMetadata, SpiStatisticsDelta, SpiStatisticsSnapshot,
     SpiSysfsMetadata, SysfsRoot,

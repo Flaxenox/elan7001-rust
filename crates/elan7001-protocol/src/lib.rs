@@ -59,6 +59,50 @@ pub const SOURCE_HID_RESET_REPORT_COUNT: u32 = 4;
 /// per `libfprint/drivers/elanspi.c` and `libfprint/fpi-spi-transfer.c`.
 pub const SOURCE_MIN_HV_SPIDEV_BUFSIZ: usize = 16_642;
 
+/// Stage 1B Phase 1 gated read-only command set.
+///
+/// Only the `0x03` SPI status read is enabled. Geometry (`0x08`, `0x09`),
+/// version (`0x0A`), register reads (`reg | 0x40`), and all mutating commands
+/// (`0x01`, `0x04`, `0x07`, `0x31`, `reg | 0x80`) remain intentionally absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage1bPhase1Command {
+    /// Read SPI Status (`0x03`) via `SPI_IOC_MESSAGE(2)`:
+    /// `xfer[0]` TX `[0x03, 0xFF]` (2 bytes), `xfer[1]` RX 1 byte.
+    ReadSpiStatus,
+}
+
+impl Stage1bPhase1Command {
+    pub const fn opcode(self) -> u8 {
+        match self {
+            Self::ReadSpiStatus => 0x03,
+        }
+    }
+
+    pub const fn tx_bytes(self) -> [u8; 2] {
+        match self {
+            Self::ReadSpiStatus => [0x03, 0xFF],
+        }
+    }
+
+    pub const fn rx_len(self) -> usize {
+        match self {
+            Self::ReadSpiStatus => 1,
+        }
+    }
+
+    pub const fn expected_total_bytes(self) -> usize {
+        self.tx_bytes().len() + self.rx_len()
+    }
+
+    pub const fn expected_messages(self) -> u64 {
+        1
+    }
+
+    pub const fn expected_transfers(self) -> u64 {
+        2
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -74,5 +118,16 @@ mod tests {
             "SOURCE-CODE-DERIVED"
         );
         assert_eq!(VerificationLevel::Unknown.to_string(), "UNKNOWN");
+    }
+
+    #[test]
+    fn stage1b_phase1_only_defines_0x03_status_framing() {
+        let cmd = Stage1bPhase1Command::ReadSpiStatus;
+        assert_eq!(cmd.opcode(), 0x03);
+        assert_eq!(cmd.tx_bytes(), [0x03, 0xFF]);
+        assert_eq!(cmd.rx_len(), 1);
+        assert_eq!(cmd.expected_total_bytes(), 3);
+        assert_eq!(cmd.expected_messages(), 1);
+        assert_eq!(cmd.expected_transfers(), 2);
     }
 }

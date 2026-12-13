@@ -1,15 +1,52 @@
 use std::fs::OpenOptions;
 use std::os::fd::AsRawFd;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use crate::error::TransportError;
-use crate::ioctl_raw::{ioctl_ior, ior, IoctlRequest};
+use crate::ioctl_raw::{ioctl_ior, ioctl_iow_slice, ior, iow_checked, IoctlRequest};
 
 // Derived from <linux/spi/spidev.h> and <asm-generic/ioctl.h>
 pub const SPI_IOC_RD_LSB_FIRST: IoctlRequest = ior(b'k', 2, std::mem::size_of::<u8>() as u32);
 pub const SPI_IOC_RD_BITS_PER_WORD: IoctlRequest = ior(b'k', 3, std::mem::size_of::<u8>() as u32);
 pub const SPI_IOC_RD_MAX_SPEED_HZ: IoctlRequest = ior(b'k', 4, std::mem::size_of::<u32>() as u32);
 pub const SPI_IOC_RD_MODE32: IoctlRequest = ior(b'k', 5, std::mem::size_of::<u32>() as u32);
+
+/// Matches `struct spi_ioc_transfer` in `<linux/spi/spidev.h>` (32 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SpiIocTransfer {
+    pub tx_buf: u64,
+    pub rx_buf: u64,
+    pub len: u32,
+    pub speed_hz: u32,
+    pub delay_usecs: u16,
+    pub bits_per_word: u8,
+    pub cs_change: u8,
+    pub tx_nbits: u8,
+    pub rx_nbits: u8,
+    pub word_delay_usecs: u8,
+    pub pad: u8,
+}
+
+/// Computes `SPI_IOC_MESSAGE(N)` matching `<linux/spi/spidev.h>`.
+pub fn spi_ioc_message(n_transfers: usize) -> Result<IoctlRequest, TransportError> {
+    if n_transfers == 0 {
+        return Err(TransportError::SafetyCheckFailed {
+            detail: "SPI_IOC_MESSAGE requires at least 1 transfer".to_string(),
+        });
+    }
+    let msg_size = n_transfers
+        .checked_mul(std::mem::size_of::<SpiIocTransfer>())
+        .and_then(|s| u32::try_from(s).ok())
+        .ok_or_else(|| TransportError::SafetyCheckFailed {
+            detail: format!("SPI_IOC_MESSAGE({n_transfers}) size overflow"),
+        })?;
+
+    iow_checked(b'k', 0, msg_size).ok_or_else(|| TransportError::SafetyCheckFailed {
+        detail: format!("SPI_IOC_MESSAGE({n_transfers}) exceeds 14-bit ioctl size field"),
+    })
+}
 
 /// Read-only SPI controller/device settings queried via `SPI_IOC_RD_*` ioctls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,9 +81,6 @@ pub trait SpidevConfigProbe {
 }
 
 /// Linux `spidev` probe issuing ONLY `O_RDONLY` `SPI_IOC_RD_*` ioctls.
-///
-/// Stage 1A safety guarantee: `SPI_IOC_MESSAGE` and write operations are not
-/// defined or invoked anywhere in this module.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LinuxSpidevProbe;
 
@@ -57,51 +91,190 @@ impl SpidevConfigProbe for LinuxSpidevProbe {
             .write(false)
             .open(dev_path)
             .map_err(|e| TransportError::from_io(dev_path, "opening spidev read-only", e))?;
-        let fd = file.as_raw_fd();
+        read_spidev_config_from_fd(file.as_raw_fd(), dev_path)
+    }
+}
 
-        let mut mode32: u32 = 0;
-        let mut bits_per_word: u8 = 0;
-        let mut lsb_first_raw: u8 = 0;
-        let mut max_speed_hz: u32 = 0;
+fn read_spidev_config_from_fd(fd: i32, dev_path: &Path) -> Result<SpidevConfig, TransportError> {
+    let mut mode32: u32 = 0;
+    let mut bits_per_word: u8 = 0;
+    let mut lsb_first_raw: u8 = 0;
+    let mut max_speed_hz: u32 = 0;
 
-        // SAFETY: `fd` is an open read-only spidev descriptor and each `SPI_IOC_RD_*`
-        // request matches the primitive output pointer type (`u32` or `u8`).
-        unsafe {
-            ioctl_ior(
-                fd,
-                dev_path,
-                SPI_IOC_RD_MODE32,
-                "SPI_IOC_RD_MODE32",
-                &mut mode32,
-            )?;
-            ioctl_ior(
-                fd,
-                dev_path,
-                SPI_IOC_RD_BITS_PER_WORD,
-                "SPI_IOC_RD_BITS_PER_WORD",
-                &mut bits_per_word,
-            )?;
-            ioctl_ior(
-                fd,
-                dev_path,
-                SPI_IOC_RD_LSB_FIRST,
-                "SPI_IOC_RD_LSB_FIRST",
-                &mut lsb_first_raw,
-            )?;
-            ioctl_ior(
-                fd,
-                dev_path,
-                SPI_IOC_RD_MAX_SPEED_HZ,
-                "SPI_IOC_RD_MAX_SPEED_HZ",
-                &mut max_speed_hz,
-            )?;
+    // SAFETY: `fd` is an open spidev descriptor and each `SPI_IOC_RD_*`
+    // request matches the primitive output pointer type (`u32` or `u8`).
+    unsafe {
+        ioctl_ior(
+            fd,
+            dev_path,
+            SPI_IOC_RD_MODE32,
+            "SPI_IOC_RD_MODE32",
+            &mut mode32,
+        )?;
+        ioctl_ior(
+            fd,
+            dev_path,
+            SPI_IOC_RD_BITS_PER_WORD,
+            "SPI_IOC_RD_BITS_PER_WORD",
+            &mut bits_per_word,
+        )?;
+        ioctl_ior(
+            fd,
+            dev_path,
+            SPI_IOC_RD_LSB_FIRST,
+            "SPI_IOC_RD_LSB_FIRST",
+            &mut lsb_first_raw,
+        )?;
+        ioctl_ior(
+            fd,
+            dev_path,
+            SPI_IOC_RD_MAX_SPEED_HZ,
+            "SPI_IOC_RD_MAX_SPEED_HZ",
+            &mut max_speed_hz,
+        )?;
+    }
+
+    Ok(SpidevConfig {
+        mode32,
+        bits_per_word,
+        lsb_first: lsb_first_raw != 0,
+        max_speed_hz,
+    })
+}
+
+/// Result of a gated Stage 1B Phase 1 `0x03` SPI status transfer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatusTransferResult {
+    pub raw_status: u8,
+    pub bytes_transferred: usize,
+    pub elapsed: Duration,
+    pub preflight_config: SpidevConfig,
+}
+
+/// Trait abstracting the gated Stage 1B Phase 1 `0x03` SPI status query.
+pub trait SpiStatusProbe {
+    fn read_status_0x03(
+        &self,
+        dev_path: &Path,
+        tx: [u8; 2],
+        max_bufsiz: usize,
+    ) -> Result<StatusTransferResult, TransportError>;
+}
+
+/// Linux `spidev` implementation of the Stage 1B Phase 1 `0x03` status query.
+///
+/// Uses a single `SPI_IOC_MESSAGE(2)` ioctl (`xfer[0]` TX 2 bytes with `cs_change = 0`,
+/// `xfer[1]` RX 1 byte with `cs_change = 0`) and validates preflight configuration,
+/// buffer bounds, and returned byte count.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LinuxSpiStatusProbe;
+
+impl SpiStatusProbe for LinuxSpiStatusProbe {
+    fn read_status_0x03(
+        &self,
+        dev_path: &Path,
+        tx: [u8; 2],
+        max_bufsiz: usize,
+    ) -> Result<StatusTransferResult, TransportError> {
+        if tx[0] != 0x03 {
+            return Err(TransportError::SafetyCheckFailed {
+                detail: format!(
+                    "Stage 1B Phase 1 permits only 0x03 status opcode, got 0x{:02X}",
+                    tx[0]
+                ),
+            });
+        }
+        if max_bufsiz < tx.len() {
+            return Err(TransportError::SafetyCheckFailed {
+                detail: format!(
+                    "spidev.bufsiz ({max_bufsiz}) is smaller than required TX/RX segment length"
+                ),
+            });
         }
 
-        Ok(SpidevConfig {
-            mode32,
-            bits_per_word,
-            lsb_first: lsb_first_raw != 0,
-            max_speed_hz,
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dev_path)
+            .map_err(|e| TransportError::from_io(dev_path, "opening spidev for status probe", e))?;
+        let fd = file.as_raw_fd();
+
+        let preflight_config = read_spidev_config_from_fd(fd, dev_path)?;
+        if preflight_config.mode_number() != 0 {
+            return Err(TransportError::SafetyCheckFailed {
+                detail: format!(
+                    "unexpected SPI mode {} (expected mode 0)",
+                    preflight_config.mode_number()
+                ),
+            });
+        }
+        if preflight_config.bits_per_word != 8 {
+            return Err(TransportError::SafetyCheckFailed {
+                detail: format!(
+                    "unexpected bits_per_word {} (expected 8)",
+                    preflight_config.bits_per_word
+                ),
+            });
+        }
+        if preflight_config.max_speed_hz == 0 {
+            return Err(TransportError::SafetyCheckFailed {
+                detail: "kernel reported max_speed_hz == 0".to_string(),
+            });
+        }
+
+        let mut rx_byte: u8 = 0;
+        let mut xfers = [
+            SpiIocTransfer {
+                tx_buf: tx.as_ptr() as u64,
+                rx_buf: 0,
+                len: tx.len() as u32,
+                speed_hz: 0,
+                delay_usecs: 0,
+                bits_per_word: 0,
+                cs_change: 0,
+                tx_nbits: 0,
+                rx_nbits: 0,
+                word_delay_usecs: 0,
+                pad: 0,
+            },
+            SpiIocTransfer {
+                tx_buf: 0,
+                rx_buf: (&mut rx_byte as *mut u8) as u64,
+                len: 1,
+                speed_hz: 0,
+                delay_usecs: 0,
+                bits_per_word: 0,
+                cs_change: 0,
+                tx_nbits: 0,
+                rx_nbits: 0,
+                word_delay_usecs: 0,
+                pad: 0,
+            },
+        ];
+
+        let req = spi_ioc_message(xfers.len())?;
+        let started = Instant::now();
+        // SAFETY: `fd` is an open `O_RDWR` spidev descriptor, `req` matches
+        // `SPI_IOC_MESSAGE(2)`, and `tx` and `rx_byte` stay alive and exclusively
+        // borrowed for the entire synchronous ioctl call.
+        let bytes_transferred =
+            unsafe { ioctl_iow_slice(fd, dev_path, req, "SPI_IOC_MESSAGE(2)", &mut xfers)? };
+        let elapsed = started.elapsed();
+
+        let expected_total = tx.len() + 1;
+        if bytes_transferred != expected_total {
+            return Err(TransportError::TransferLengthMismatch {
+                path: dev_path.to_path_buf(),
+                expected: expected_total,
+                actual: bytes_transferred,
+            });
+        }
+
+        Ok(StatusTransferResult {
+            raw_status: rx_byte,
+            bytes_transferred,
+            elapsed,
+            preflight_config,
         })
     }
 }
@@ -111,11 +284,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn verifies_spidev_rd_ioctl_encodings() {
+    fn verifies_spidev_rd_ioctl_encodings_and_transfer_struct() {
+        assert_eq!(std::mem::size_of::<SpiIocTransfer>(), 32);
         assert_eq!(SPI_IOC_RD_LSB_FIRST as u32, 0x8001_6b02);
         assert_eq!(SPI_IOC_RD_BITS_PER_WORD as u32, 0x8001_6b03);
         assert_eq!(SPI_IOC_RD_MAX_SPEED_HZ as u32, 0x8004_6b04);
         assert_eq!(SPI_IOC_RD_MODE32 as u32, 0x8004_6b05);
+        assert_eq!(spi_ioc_message(1).unwrap() as u32, 0x4020_6b00);
+        assert_eq!(spi_ioc_message(2).unwrap() as u32, 0x4040_6b00);
+        assert!(spi_ioc_message(0).is_err());
+        assert!(spi_ioc_message(1000).is_err());
     }
 
     #[test]
@@ -130,5 +308,13 @@ mod tests {
         assert!(cfg.cpol());
         assert_eq!(cfg.mode_number(), 3);
         assert!(!cfg.cs_high());
+    }
+
+    #[test]
+    fn rejects_non_status_opcode_in_phase1_probe() {
+        let err = LinuxSpiStatusProbe
+            .read_status_0x03(Path::new("/dev/null"), [0x08, 0xFF], 4096)
+            .unwrap_err();
+        assert!(matches!(err, TransportError::SafetyCheckFailed { .. }));
     }
 }
