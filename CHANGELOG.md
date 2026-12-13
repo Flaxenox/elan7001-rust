@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added & Verified
+- **Hardware-Confirmed Stage 1B `dump-regs` Baseline (ASUS VivoBook X415EA):** Recorded live active-page read-only values `0x07=0x00`, `0x17=0x00`, `0x27=0x00`, `0x28=0x00`, `0x3D=0xFD` (`messages=+5, transfers=+10, bytes=+10 (tx=+5/rx=+5), errors=+0, timedout=+0, exact_match=true`) in [docs/PROTOCOL.md](docs/PROTOCOL.md), [docs/DIAGNOSTIC_PLAN.md](docs/DIAGNOSTIC_PLAN.md), [TODO.md](TODO.md), and [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
+- **Capture Pipeline Audit ([docs/CAPTURE_PIPELINE_AUDIT.md](docs/CAPTURE_PIPELINE_AUDIT.md)):** Documented every operation in execution order (wires, CS, delays, `bufsiz=4096`, HID gating, error recovery, and Confirmed vs. Source-Supported vs. Unknown classifications).
+
+### Fixed (Capture Pipeline Audit)
+- Aligned `GdacSearchState::step_with_mean` in `elan7001-protocol` to halve `step` *before* updating `gdac` (`elanspi.c:891` and `proto/main.cpp:441`).
+- Added best-effort `SelectPage(0)` + `WriteRegister(0x00, 0x00)` write-protect restore on mid-calibration errors in `CaptureSession::initialize_and_calibrate` (`ELANSPI_CALIBHV_PROTECT`).
+- Fixed `correct_with_bg` and `rotate_pixels` in `elan7001-capture` to match `elanspi_correct_with_bg` (`raw.saturating_sub(bg)` counting `raw < bg` as invalid) and `elanspi_lookup_pixel_with_rotation` (`Rotate90Left` index mapping).
+- Fixed `run_capture_raw` in `elan7001-cli` to return `ExitCode(1)` on finger-wait timeout when `--single-frame` is not set.
+
 ### Hardened (Stage 1B `dump-regs` Safety Audit)
 - Separated `dump-regs` / `probe-reg` onto dedicated read-only `SpiRegisterReadProbe` / `LinuxSpiRegisterProbe` (`SPI_IOC_MESSAGE(2)`, TX `[reg | 0x40]` 1 byte -> RX 1 byte, no write/reset/calib/capture methods exposed).
 - Restricted default `dump-regs` scope to upstream `libfprint` (`elanspi.c`) read-verified registers `UPSTREAM_READ_VERIFIED_REGISTERS` (`[0x07, 0x17, 0x27, 0x28, 0x3D]`), explicitly excluding the remaining 59 unread registers unless `--include-unverified-0x00-0x3f` / `--allow-unverified` is explicitly requested.

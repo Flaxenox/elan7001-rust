@@ -208,49 +208,59 @@ impl<'a, S: SpiTransport> CaptureSession<'a, S> {
             REG_WRITE_PROTECT_REG,
             REG_WRITE_UNPROTECT_VALUE,
         )?)?;
-        for entry in HV_PAGE0_TABLE {
-            self.send_cmd(Efsa80scCommand::write_register(entry.reg, entry.value)?)?;
-        }
-
-        self.send_cmd(Efsa80scCommand::select_page(1)?)?;
-        for entry in HV_PAGE1_TABLE {
-            self.send_cmd(Efsa80scCommand::write_register(entry.reg, entry.value)?)?;
-        }
-
-        self.send_cmd(Efsa80scCommand::select_page(0)?)?;
-
-        // 10-bit GDAC binary search targeting background mean = 3000.
-        let mut gdac = GdacSearchState::new();
-        let (gdac_final, gdac_mean) = loop {
-            for entry in gdac.current_register_writes() {
+        let calib_result: Result<(u16, i64, usize), CaptureError> = (|| {
+            for entry in HV_PAGE0_TABLE {
                 self.send_cmd(Efsa80scCommand::write_register(entry.reg, entry.value)?)?;
             }
-            let frame = self.capture_raw_frame(cfg)?;
-            let sum: u64 = frame.pixels.iter().map(|&p| p as u64).sum();
-            let mean = (sum / frame.pixels.len() as u64) as i64;
-            match gdac.step_with_pixels(&frame.pixels) {
-                GdacStepOutcome::Converged { gdac, mean, .. } => break (gdac, mean),
-                GdacStepOutcome::FinishedBest {
-                    best_gdac,
-                    last_mean,
-                    ..
-                } => {
-                    for entry in encode_gdac_registers(best_gdac)? {
-                        self.send_cmd(Efsa80scCommand::write_register(entry.reg, entry.value)?)?;
-                    }
-                    break (best_gdac, last_mean);
-                }
-                GdacStepOutcome::Continue { .. } => {
-                    let _ = mean;
-                }
-            }
-        };
 
-        // Re-lock calibration write protection before live captures.
-        self.send_cmd(Efsa80scCommand::write_register(
-            REG_WRITE_PROTECT_REG,
-            REG_WRITE_PROTECT_VALUE,
-        )?)?;
+            self.send_cmd(Efsa80scCommand::select_page(1)?)?;
+            for entry in HV_PAGE1_TABLE {
+                self.send_cmd(Efsa80scCommand::write_register(entry.reg, entry.value)?)?;
+            }
+
+            self.send_cmd(Efsa80scCommand::select_page(0)?)?;
+
+            // 10-bit GDAC binary search targeting background mean = 3000.
+            let mut gdac = GdacSearchState::new();
+            let (gdac_final, gdac_mean) = loop {
+                for entry in gdac.current_register_writes() {
+                    self.send_cmd(Efsa80scCommand::write_register(entry.reg, entry.value)?)?;
+                }
+                let frame = self.capture_raw_frame(cfg)?;
+                match gdac.step_with_pixels(&frame.pixels) {
+                    GdacStepOutcome::Converged { gdac: g, mean, .. } => break (g, mean),
+                    GdacStepOutcome::FinishedBest {
+                        best_gdac,
+                        last_mean,
+                        ..
+                    } => {
+                        for entry in encode_gdac_registers(best_gdac)? {
+                            self.send_cmd(Efsa80scCommand::write_register(
+                                entry.reg,
+                                entry.value,
+                            )?)?;
+                        }
+                        break (best_gdac, last_mean);
+                    }
+                    GdacStepOutcome::Continue { .. } => {}
+                }
+            };
+            Ok((gdac_final, gdac_mean, gdac.iterations()))
+        })();
+
+        // Always attempt best-effort Page 0 write-protect lock (`0x00 = 0x00`, matching
+        // `ELANSPI_CALIBHV_PROTECT` cleanup state) even if calibration aborted mid-way.
+        let lock_res = (|| -> Result<(), CaptureError> {
+            self.send_cmd(Efsa80scCommand::select_page(0)?)?;
+            self.send_cmd(Efsa80scCommand::write_register(
+                REG_WRITE_PROTECT_REG,
+                REG_WRITE_PROTECT_VALUE,
+            )?)?;
+            Ok(())
+        })();
+
+        let (gdac_final, gdac_mean, gdac_iterations) = calib_result?;
+        lock_res?;
 
         let background_frame = self.capture_raw_frame(cfg)?;
 
@@ -261,7 +271,7 @@ impl<'a, S: SpiTransport> CaptureSession<'a, S> {
             identity,
             hid_reset_issued,
             gdac_final,
-            gdac_iterations: gdac.iterations(),
+            gdac_iterations,
             gdac_mean,
             background_frame,
         })
@@ -392,9 +402,9 @@ mod tests {
                 for x in 0..EFSA80SC_WIDTH {
                     let delta = if self.finger_present {
                         if ((x + y) / 4) % 2 == 0 {
-                            1400
+                            3000
                         } else {
-                            -1400
+                            200
                         }
                     } else {
                         0

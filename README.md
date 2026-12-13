@@ -2,9 +2,9 @@
 
 Independent userspace Linux fingerprint driver in **Rust** for the **ELAN7001** (`eFSA80SC`) SPI fingerprint sensor (targeted on the **ASUS VivoBook X415EA**), without depending on `libfprint` or `fprintd`.
 
-> **Development Status:** **Stage 1B Identity Confirmed (`eFSA80SC`); Full Offline Capture, Matcher & CLI Software Pipeline Implemented (`42` tests passing); Live Register Dump & Gated Capture Pending User Authorization**
+> **Development Status:** **Stage 1B Complete (`eFSA80SC`, `dump-regs` Verified); Full Capture Pipeline Audited (`43` offline tests passing); Gated First Capture Pending `spidev.bufsiz >= 16640` & User Authorization**
 >
-> Live hardware diagnostics (`diagnose`, `probe-status` `0x03=0x41`, `probe-height` `0x08=0x4F`, `probe-width` `0x09=0x4F`, `probe-version` `0x0A=0x21`) succeeded on the target ASUS VivoBook X415EA with exact SPI statistics deltas and zero errors/timeouts, identifying `eFSA80SC` (`80×80`, `ic_version=2`, `sensor_id=0x0E`, `is_otp_model=false`).
+> Live hardware diagnostics (`diagnose`, `probe-status` `0x03=0x41`, `probe-height` `0x08=0x4F`, `probe-width` `0x09=0x4F`, `probe-version` `0x0A=0x21`, and `dump-regs` active-page `0x07=0x00, 0x17=0x00, 0x27=0x00, 0x28=0x00, 0x3D=0xFD`) succeeded on ASUS VivoBook X415EA with exact SPI statistics deltas and zero errors/timeouts.
 >
 > **Important Safety Notice:** Reset (`0x31`), HID reset (`0x0E`), calibration, register writes (`reg | 0x80`), and image capture (`0x01`/`0x10`) have **NOT** been executed against live hardware yet and are strictly gated behind `--confirm-hardware-write` (and `--allow-hid-reset`). All read-only diagnostic commands remain isolated from state-changing paths.
 
@@ -21,7 +21,7 @@ Independent userspace Linux fingerprint driver in **Rust** for the **ELAN7001** 
 | SPI Device | `spi-ELAN7001:00` (`MODALIAS=acpi:ELAN7001:`) |
 | Kernel Driver / Node | `spidev` → `/dev/spidev0.0` (Mode `0`, `8`-bit, MSB-first, `12 MHz`, `bufsiz=4096`) |
 | Touchpad (Companion HID) | `ASUE1301:00 04F3:3128` (`0018:04F3:3128.0006`, `hid-multitouch`, `/dev/hidraw5`) |
-| Confirmed Sensor Responses | `0x03=0x41`, `0x08=0x4F` (`80`), `0x09=0x4F` (`80`), `0x0A=0x21` (`ic_version=2` → `eFSA80SC`) |
+| Confirmed Sensor Responses | `0x03=0x41`, `0x08=0x4F` (`80`), `0x09=0x4F` (`80`), `0x0A=0x21` (`eFSA80SC`); active-page regs `0x07=0x00`, `0x17=0x00`, `0x27=0x00`, `0x28=0x00`, `0x3D=0xFD` |
 | OS / Kernel | Ubuntu Linux (`7.3.0-15-generic`) |
 
 See [docs/HARDWARE.md](docs/HARDWARE.md) and [docs/PROTOCOL.md](docs/PROTOCOL.md) for complete verified details.
@@ -97,6 +97,7 @@ sudo cargo run --release -p elan7001-cli -- capture-raw --out frame.pgm --single
 - [docs/HARDWARE.md](docs/HARDWARE.md) — ASUS VivoBook X415EA topology, sysfs, and HID metadata
 - [docs/PROTOCOL.md](docs/PROTOCOL.md) — Complete `eFSA80SC` SPI & HID protocol reference (Hardware-Confirmed vs. Source-Verified vs. Unverified)
 - [docs/DIAGNOSTIC_PLAN.md](docs/DIAGNOSTIC_PLAN.md) — Safe incremental hardware verification plan
+- [docs/CAPTURE_PIPELINE_AUDIT.md](docs/CAPTURE_PIPELINE_AUDIT.md) — Complete first-image capture pipeline safety & correctness audit
 - [docs/DESKTOP_INTEGRATION.md](docs/DESKTOP_INTEGRATION.md) — Standalone PAM & GNOME/GDM integration plan with rollback
 - [KNOWN_ISSUES.md](KNOWN_ISSUES.md) — Confirmed bugs, blockers, and unverified assumptions
 - [TODO.md](TODO.md) — Roadmap and verification checklist

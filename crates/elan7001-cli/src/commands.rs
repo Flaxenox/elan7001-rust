@@ -656,10 +656,7 @@ pub fn run_capture_raw(opts: &CaptureRawOptions<'_>) -> ExitCode {
     loop {
         match session.capture_and_process_frame(&cfg, Some(&cal.background_frame)) {
             Ok((raw, processed, presence, stats)) => {
-                if opts.single_frame
-                    || presence == FingerPresence::Fingerprint
-                    || Instant::now() >= deadline
-                {
+                if opts.single_frame || presence == FingerPresence::Fingerprint {
                     if let Err(err) = write_pgm_p5(opts.out_pgm, &processed) {
                         eprintln!("error: failed to write '{}': {err}", opts.out_pgm.display());
                         return ExitCode::from(1);
@@ -685,6 +682,15 @@ pub fn run_capture_raw(opts: &CaptureRawOptions<'_>) -> ExitCode {
                         stats.mean_valid
                     );
                     return ExitCode::SUCCESS;
+                }
+                if Instant::now() >= deadline {
+                    eprintln!(
+                        "error: timed out waiting for finger placement after {} ms (last presence={presence:?}, stddev_sq={}, invalid={}%)",
+                        opts.timeout_ms,
+                        stats.stddev_sq,
+                        stats.invalid_percent
+                    );
+                    return ExitCode::from(1);
                 }
                 std::thread::sleep(Duration::from_millis(80));
             }

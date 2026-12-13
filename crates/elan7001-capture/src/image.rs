@@ -51,13 +51,15 @@ pub struct FrameStats {
     pub max_valid: i32,
 }
 
-/// Signed intermediate buffer after background subtraction and clipping checks.
+/// Buffer after `elanspi_correct_with_bg` subtraction (`raw.saturating_sub(bg)`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BgCorrectedFrame {
     pub width: u16,
     pub height: u16,
-    /// Pixel values shifted by background pedestal (`-1` marks invalid/clipped pixels).
+    /// Clamped non-negative background-subtracted pixel intensities (`0` when `raw < bg`).
     pub values: Vec<i32>,
+    /// Number of pixels where `raw < bg` (tracked as invalid by `elanspi_correct_with_bg`).
+    pub invalid_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,8 +103,8 @@ impl fmt::Display for ImageError {
 
 impl std::error::Error for ImageError {}
 
-/// Background subtraction matching `elanspi_correct_with_bg`:
-/// `val = raw - bg + 3000` (if `bg` is present), marking `0` or `> 0xFFFF` as invalid (`-1`).
+/// Background subtraction matching `elanspi.c:elanspi_correct_with_bg`:
+/// `if raw < bg { invalid_count += 1; 0 } else { raw - bg }`.
 pub fn correct_with_bg(
     frame: &RawSensorFrame,
     bg: Option<&RawSensorFrame>,
@@ -128,26 +130,28 @@ pub fn correct_with_bg(
     }
 
     let mut values = Vec::with_capacity(expected_len);
+    let mut invalid_count = 0usize;
     for (idx, &raw_px) in frame.pixels.iter().enumerate() {
-        if raw_px == 0 {
-            values.push(-1);
-            continue;
-        }
         let corrected = match bg {
-            Some(bg_frame) => (raw_px as i32) - (bg_frame.pixels[idx] as i32) + 3000,
+            Some(bg_frame) => {
+                let bg_px = bg_frame.pixels[idx];
+                if raw_px < bg_px {
+                    invalid_count += 1;
+                    0
+                } else {
+                    (raw_px - bg_px) as i32
+                }
+            }
             None => raw_px as i32,
         };
-        if !(1..=0xFFFF).contains(&corrected) {
-            values.push(-1);
-        } else {
-            values.push(corrected);
-        }
+        values.push(corrected);
     }
 
     Ok(BgCorrectedFrame {
         width: frame.width,
         height: frame.height,
         values,
+        invalid_count,
     })
 }
 
@@ -158,55 +162,44 @@ pub fn classify_finger_presence(
     press_mode: bool,
 ) -> (FingerPresence, FrameStats) {
     let total = corrected.values.len().max(1);
-    let mut sum: i64 = 0;
-    let mut valid_count: usize = 0;
-    let mut min_valid = i32::MAX;
-    let mut max_valid = i32::MIN;
+    let invalid_percent = ((corrected.invalid_count * 100) / total) as u8;
+    let valid_count = total.saturating_sub(corrected.invalid_count);
 
-    for &v in &corrected.values {
-        if v >= 0 {
-            sum += v as i64;
-            valid_count += 1;
-            min_valid = min_valid.min(v);
-            max_valid = max_valid.max(v);
-        }
-    }
+    let sum: i64 = corrected.values.iter().map(|&v| v as i64).sum();
+    let min_valid = *corrected.values.iter().min().unwrap_or(&0);
+    let max_valid = *corrected.values.iter().max().unwrap_or(&0);
 
-    let invalid_count = total.saturating_sub(valid_count);
-    let invalid_percent = ((invalid_count * 100) / total) as u8;
-    if valid_count == 0 {
-        return (
-            FingerPresence::Empty,
-            FrameStats {
-                valid_pixels: 0,
-                invalid_percent: 100,
-                mean_valid: 0.0,
-                stddev_sq: 0,
-                min_valid: 0,
-                max_valid: 0,
-            },
-        );
-    }
-
-    let mean = (sum as f64) / (valid_count as f64);
+    let mean = (sum as f64) / (total as f64);
     let mut sq_acc: f64 = 0.0;
     for &v in &corrected.values {
-        if v >= 0 {
-            let d = (v as f64) - mean;
-            sq_acc += d * d;
-        }
+        let d = (v as f64) - mean;
+        sq_acc += d * d;
     }
-    let stddev_sq = (sq_acc / (valid_count as f64)) as u64;
+    let stddev_sq = (sq_acc / (total as f64)) as u64;
 
     let min_empty_invalid_percent = 6;
     let max_real_invalid_percent = 3;
     let min_real_stddev_sq: u64 = 592 * 592;
     let max_empty_stddev_sq: u64 = if press_mode { 100 * 100 } else { 350 * 350 };
 
-    let presence = if stddev_sq > min_real_stddev_sq && invalid_percent <= max_real_invalid_percent
-    {
+    let mut is_fp = 0i32;
+    let mut is_empty = 0i32;
+    if invalid_percent < max_real_invalid_percent {
+        is_fp += 1;
+    }
+    if invalid_percent > min_empty_invalid_percent {
+        is_empty += 1;
+    }
+    if stddev_sq > min_real_stddev_sq {
+        is_fp += 1;
+    }
+    if stddev_sq < max_empty_stddev_sq {
+        is_empty += 1;
+    }
+
+    let presence = if is_fp > is_empty {
         FingerPresence::Fingerprint
-    } else if stddev_sq < max_empty_stddev_sq || invalid_percent >= min_empty_invalid_percent {
+    } else if is_empty > is_fp {
         FingerPresence::Empty
     } else {
         FingerPresence::Unclear
@@ -225,7 +218,7 @@ pub fn classify_finger_presence(
     )
 }
 
-/// Rotates a frame buffer using the mapping in `elanspi.c:elanspi_lookup_pixel_with_rotation`.
+/// Rotates a frame buffer using the exact coordinate mapping in `elanspi.c:elanspi_lookup_pixel_with_rotation`.
 pub fn rotate_pixels<T: Copy + Default>(
     width: usize,
     height: usize,
@@ -245,8 +238,8 @@ pub fn rotate_pixels<T: Copy + Default>(
             let mut out = vec![T::default(); out_w * out_h];
             for y in 0..out_h {
                 for x in 0..out_w {
-                    let src_x = width - 1 - y;
-                    let src_y = x;
+                    let src_x = y;
+                    let src_y = width - 1 - x;
                     out[y * out_w + x] = src[src_y * width + src_x];
                 }
             }
@@ -258,8 +251,8 @@ pub fn rotate_pixels<T: Copy + Default>(
             let mut out = vec![T::default(); out_w * out_h];
             for y in 0..out_h {
                 for x in 0..out_w {
-                    let src_x = y;
-                    let src_y = height - 1 - x;
+                    let src_x = height - 1 - y;
+                    let src_y = x;
                     out[y * out_w + x] = src[src_y * width + src_x];
                 }
             }
@@ -495,16 +488,20 @@ mod tests {
     #[test]
     fn background_correction_and_finger_presence_separate_empty_vs_ridge_frames() {
         let bg = raw_frame_efsa80sc(vec![3000u16; EFSA80SC_PIXEL_COUNT]).unwrap();
-        let empty = raw_frame_efsa80sc(vec![3020u16; EFSA80SC_PIXEL_COUNT]).unwrap();
+        // Realistic empty frame fluctuates +/-10 around pedestal (~50% < bg -> Empty).
+        let empty_pixels: Vec<u16> = (0..EFSA80SC_PIXEL_COUNT)
+            .map(|i| if i % 2 == 0 { 2990 } else { 3010 })
+            .collect();
+        let empty = raw_frame_efsa80sc(empty_pixels).unwrap();
         let corr_empty = correct_with_bg(&empty, Some(&bg)).unwrap();
         let (presence_empty, _) = classify_finger_presence(&corr_empty, true);
         assert_eq!(presence_empty, FingerPresence::Empty);
 
-        // Synthetic striped ridge pattern (+/- 1500 counts -> stddev ~ 1500 > 592).
+        // Synthetic striped ridge pattern (+0..+3000 above bg -> stddev ~ 1500 > 592).
         let mut ridge_pixels = Vec::with_capacity(EFSA80SC_PIXEL_COUNT);
         for y in 0..EFSA80SC_HEIGHT {
             for x in 0..EFSA80SC_WIDTH {
-                let delta = if ((x + y) / 4) % 2 == 0 { 1500 } else { -1500 };
+                let delta = if ((x + y) / 4) % 2 == 0 { 3000 } else { 0 };
                 ridge_pixels.push((3000i32 + delta) as u16);
             }
         }
@@ -536,10 +533,10 @@ mod tests {
         src[0] = 255;
         let (w, h, rot) = rotate_pixels(80, 80, &src, Rotation::Rotate90Left);
         assert_eq!((w, h), (80, 80));
-        // (width - 1 - 0, 0) rotated 90 deg left -> x=0, y=79
-        assert_eq!(rot[79 * 80], 255);
+        // `elanspi_lookup_pixel_with_rotation`: src_x = y, src_y = width - 1 - x -> (0,0) lands at (x=79, y=0).
+        assert_eq!(rot[79], 255);
         let smoothed = gaussian_smooth_7tap(&rot, 80, 80);
         assert_eq!(smoothed.len(), 6400);
-        assert!(smoothed[79 * 80] > 0 && smoothed[79 * 80] < 255);
+        assert!(smoothed[79] > 0 && smoothed[79] < 255);
     }
 }

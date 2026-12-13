@@ -913,6 +913,9 @@ impl GdacSearchState {
             };
         }
 
+        // Upstream `elanspi.c:891` and `proto/main.cpp:441` halve `step` BEFORE
+        // adjusting `gdac`, keeping the search within `0x001..=0x1FF` from `0x100`.
+        self.step >>= 1;
         if self.step == 0 || self.iterations >= 16 {
             return GdacStepOutcome::FinishedBest {
                 best_gdac: self.best_gdac,
@@ -927,7 +930,6 @@ impl GdacSearchState {
             self.gdac.saturating_sub(self.step)
         };
         self.gdac = next;
-        self.step >>= 1;
 
         GdacStepOutcome::Continue {
             next_gdac: self.gdac,

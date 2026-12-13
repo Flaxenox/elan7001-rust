@@ -57,6 +57,7 @@ Stage 1A hardware-confirmed `SPI mode 0`, `8 bits/word`, `MSB-first`, `12,000,00
 - **`0x08` Raw Height (`probe-height`):** Returned **`0x4F`** (decimal `79`); `+1` message, `+2` transfers (`+3` bytes: `+2` TX, `+1` RX), `0` errors, `0` timeouts. Source-derived interpretation: `raw + 1 = 80`.
 - **`0x09` Raw Width (`probe-width`):** Returned **`0x4F`** (decimal `79`); `+1` message, `+2` transfers (`+3` bytes: `+2` TX, `+1` RX), `0` errors, `0` timeouts. Source-derived interpretation: `raw + 1 = 80` (`80 × 80`).
 - **`0x0A` Raw IC Version (`probe-version`):** Returned **`0x21`** (`0b0010_0001`); `+1` message, `+2` transfers (`+3` bytes: `+2` TX, `+1` RX), `0` errors, `0` timeouts. Source-derived interpretation: `(0x21 & 0x70) >> 4 = 2` (`eFSA80SC`, `sensor_id = 0x0E`, `is_otp_model = false`, HV 2-page calibration).
+- **Upstream Read-Verified Register Baseline (`dump-regs`, active boot page unconfirmed):** Returned `0x07=0x00`, `0x17=0x00`, `0x27=0x00`, `0x28=0x00`, `0x3D=0xFD`; `+5` messages, `+10` transfers, `+10` bytes (`+5` TX, `+5` RX), `0` errors, `0` timeouts, `exact_match=true`.
 
 ### Read-Only Register Probing & Gated Capture Readiness (Next Hardware Steps)
 - **Read-only (`probe-reg 0x17` / `dump-regs`):** Uses dedicated `SpiRegisterReadProbe` (`LinuxSpiRegisterProbe` — no write/reset/calib/capture methods) executing `SPI_IOC_MESSAGE(2)` (`TX [reg | 0x40]` 1B, `RX` 1B, `cs_change = 0`) with preflight `mode=0, 8bpw, MSB-first` checks and per-transfer latency warnings.

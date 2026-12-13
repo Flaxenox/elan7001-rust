@@ -126,6 +126,15 @@ Every info probe uses `SPI_IOC_MESSAGE(2)` (`xfer[0]` TX `[cmd, 0xFF]`, `xfer[1]
 
 ## 7. Register-Read Audit (`0x00..=0x3F`, `reg | 0x40`)
 
+- **Hardware-Confirmed Pre-Reset Baseline (Currently Active Register Page, X415EA):**
+  Executed `elan7001-cli dump-regs` strictly read-only (`SPI_IOC_MESSAGE(2)`: TX `[reg | 0x40]` 1B, RX 1B, no page selection `0x07`, no reset, no calibration, no writes, no capture, no HID access):
+  - `reg 0x07` (`cmd 0x47`) = **`0x00`** (`0b00000000`, dec `0`)
+  - `reg 0x17` (`cmd 0x57`) = **`0x00`** (`0b00000000`, dec `0`)
+  - `reg 0x27` (`cmd 0x67`) = **`0x00`** (`0b00000000`, dec `0`)
+  - `reg 0x28` (`cmd 0x68`) = **`0x00`** (`0b00000000`, dec `0`)
+  - `reg 0x3D` (`cmd 0x7D`) = **`0xFD`** (`0b11111101`, dec `253`)
+  - Verified SPI statistics delta: `messages=+5, transfers=+10, bytes=+10 (tx=+5/rx=+5), errors=+0, timedout=+0, exact_match=true`.
+  - *(Note: Which register page `0` or `1` is active prior to `0x07` is not independently established; no semantic register meanings are inferred from these raw values.)*
 - **Source-Confirmed Registers Read by Upstream `libfprint` (`elanspi.c`):**
   - `0x17` (`elanspi.c:973`, `ELANSPI_INIT_READ_REG17`): Read unconditionally during initialization of all variants, including `eFSA80SC`.
   - `0x07` (`elanspi.c:1081`), `0x27` (`elanspi.c:1050`), `0x28` (`elanspi.c:1036`), `0x3D` (`elanspi.c:1014`): Explicitly read by `elanspi_read_register` in upstream OTP initialization paths (`0x07` is also `GDAC_L` on Page 0).
