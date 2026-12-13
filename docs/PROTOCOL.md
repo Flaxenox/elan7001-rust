@@ -44,12 +44,12 @@
 
 *(Source-Code-Derived framing: `libfprint`'s `elanspi.c` + `fpi-spi-transfer.c` issue a single `SPI_IOC_MESSAGE(2)` with `cs_change = 0` so CS stays continuously asserted across `xfer[0]` TX `[cmd, 0xFF]` and `xfer[1]` RX 1 byte while clocking `0x00`; `proto/main.cpp` issued a single 3-byte full-duplex transfer `[cmd, 0xFF, 0xFF]` and read byte 2. Historical `spi-ELAN7001:00` stats show `503` transfers in `0-1` and `755` in `2-3`, matching `SPI_IOC_MESSAGE(2)`.)*
 
-| Opcode | Field | Post-Processing in `elanspi.c` |
-|---|---|---|
-| `0x03` | SPI Status | Bit 2 (`0x04`): image/line ready; (`notes.txt` notes bit 0 / bit 7 meanings, unverified) |
-| `0x08` | Raw Sensor Height | `sensor_height = raw + 1` |
-| `0x09` | Raw Sensor Width | `sensor_width = raw + 1` |
-| `0x0A` | Raw IC Version | `(raw_version & 0x70) >> 4` (for `0x50x0x50` / `0x40x0x58` sensors) |
+| Opcode | Field | Status | Post-Processing / Observations |
+|---|---|---|---|
+| `0x03` | SPI Status | **Hardware-Confirmed (`0x41`)** | Live X415EA Stage 1B Phase 1 returned **`0x41`** (`0b0100_0001`, `+1` msg, `+2` xfers, `+3` bytes, `0` errors, `0` timeouts). Confirmed meaning (from `elanspi.c`): Bit 2 (`0x04`) = image/line ready (`0` in `0x41`). Unverified hypotheses: Bit 0 (`0x01`) = reset/ready flag (`notes.txt`), Bit 6 (`0x40`) = observed in `0x41` and pre-reset `eFSA80SC` `0x4D` in community logs (undocumented; cleared to `0x01` after `0x31` SW reset in `elan-spi-fingerprint#3`), Bit 7 (`0x80`) = calibrated (`notes.txt`). |
+| `0x08` | Raw Sensor Height | **Source-Code-Derived** | `elanspi.c:963` computes `sensor_height = raw + 1` (except v0 sensors reporting `+1`). |
+| `0x09` | Raw Sensor Width | **Source-Code-Derived** | `elanspi.c:971` computes `sensor_width = raw + 1`. |
+| `0x0A` | Raw IC Version | **Source-Code-Derived** | `elanspi.c:370` computes `(raw_version & 0x70) >> 4` (for `0x50x0x50` / `0x40x0x58` sensors). |
 
 ### 3.3 Register Access Commands
 

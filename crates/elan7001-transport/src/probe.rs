@@ -3,12 +3,12 @@ use std::time::Duration;
 
 use crate::diagnose::Stage1aTargets;
 use crate::error::TransportError;
-use crate::spidev::{SpiStatusProbe, StatusTransferResult};
+use crate::spidev::{validate_stage1b_info_tx, InfoTransferResult, SpiInfoProbe};
 use crate::sysfs::{SpiStatisticsDelta, SpiStatisticsSnapshot, SpiSysfsMetadata, SysfsRoot};
 
-/// Expected vs. observed SPI statistics delta verification for Stage 1B Phase 1.
+/// Expected vs. observed SPI statistics delta verification for Stage 1B single-command probes.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StatusDeltaVerification {
+pub struct InfoDeltaVerification {
     pub expected_messages: u64,
     pub expected_transfers: u64,
     pub expected_bytes: u64,
@@ -18,7 +18,7 @@ pub struct StatusDeltaVerification {
     pub mismatches: Vec<String>,
 }
 
-impl StatusDeltaVerification {
+impl InfoDeltaVerification {
     pub fn verify(
         expected_messages: u64,
         expected_transfers: u64,
@@ -78,36 +78,29 @@ impl StatusDeltaVerification {
     }
 }
 
-/// Complete report of a gated Stage 1B Phase 1 `0x03` SPI status probe.
+/// Complete report of a gated Stage 1B single-command device-info probe.
 #[derive(Debug, Clone)]
-pub struct Stage1bStatusReport {
+pub struct Stage1bInfoReport {
     pub spidev_path: PathBuf,
     pub spi_sysfs: SpiSysfsMetadata,
     pub stats_before: SpiStatisticsSnapshot,
-    pub transfer: StatusTransferResult,
+    pub transfer: InfoTransferResult,
     pub stats_after: SpiStatisticsSnapshot,
     pub stats_delta: SpiStatisticsDelta,
-    pub delta_verification: StatusDeltaVerification,
+    pub delta_verification: InfoDeltaVerification,
     pub warnings: Vec<String>,
 }
 
-/// Runs **only** the Stage 1B Phase 1 `0x03` SPI status probe after validating
-/// sysfs topology, `spidev` driver binding, and `spidev.bufsiz`.
-pub fn run_stage1b_status_probe<P: SpiStatusProbe>(
+/// Runs a single gated Stage 1B read-only info probe (`0x03`, `0x08`, `0x09`, or `0x0A`)
+/// after validating sysfs topology, `spidev` driver binding, and `spidev.bufsiz`.
+pub fn run_stage1b_info_probe<P: SpiInfoProbe>(
     sysfs: &SysfsRoot,
     targets: &Stage1aTargets,
     probe: &P,
     tx: [u8; 2],
     timeout_warn_threshold: Duration,
-) -> Result<Stage1bStatusReport, TransportError> {
-    if tx[0] != 0x03 {
-        return Err(TransportError::SafetyCheckFailed {
-            detail: format!(
-                "Stage 1B Phase 1 permits only 0x03 status opcode, got 0x{:02X}",
-                tx[0]
-            ),
-        });
-    }
+) -> Result<Stage1bInfoReport, TransportError> {
+    validate_stage1b_info_tx(tx)?;
 
     let spi_sysfs = sysfs.read_spi_metadata(
         &targets.spidev_sysfs_name,
@@ -133,12 +126,11 @@ pub fn run_stage1b_status_probe<P: SpiStatusProbe>(
 
     let stats_before = sysfs.read_spi_statistics(&targets.expected_spi_device)?;
 
-    let transfer = probe.read_status_0x03(&targets.spidev_path, tx, bufsiz)?;
+    let transfer = probe.read_info_byte(&targets.spidev_path, tx, bufsiz)?;
 
     let stats_after = sysfs.read_spi_statistics(&targets.expected_spi_device)?;
     let stats_delta = stats_before.diff(&stats_after);
-    let delta_verification =
-        StatusDeltaVerification::verify(1, 2, tx.len() as u64, 1, &stats_delta);
+    let delta_verification = InfoDeltaVerification::verify(1, 2, tx.len() as u64, 1, &stats_delta);
 
     let mut warnings = Vec::new();
     if transfer.elapsed > timeout_warn_threshold {
@@ -148,7 +140,7 @@ pub fn run_stage1b_status_probe<P: SpiStatusProbe>(
         ));
     }
 
-    Ok(Stage1bStatusReport {
+    Ok(Stage1bInfoReport {
         spidev_path: targets.spidev_path.clone(),
         spi_sysfs,
         stats_before,
@@ -170,9 +162,9 @@ mod tests {
     use std::path::Path;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    struct MockStatusProbe {
+    struct MockInfoProbe {
         stats_dir: PathBuf,
-        result: Result<StatusTransferResult, TransportError>,
+        result: Result<InfoTransferResult, TransportError>,
         delta_messages: u64,
         delta_transfers: u64,
         delta_bytes: u64,
@@ -182,13 +174,13 @@ mod tests {
         observed_tx: RefCell<Option<[u8; 2]>>,
     }
 
-    impl SpiStatusProbe for MockStatusProbe {
-        fn read_status_0x03(
+    impl SpiInfoProbe for MockInfoProbe {
+        fn read_info_byte(
             &self,
             _dev_path: &Path,
             tx: [u8; 2],
             _max_bufsiz: usize,
-        ) -> Result<StatusTransferResult, TransportError> {
+        ) -> Result<InfoTransferResult, TransportError> {
             *self.observed_tx.borrow_mut() = Some(tx);
             if let Ok(res) = &self.result {
                 bump_counter(&self.stats_dir.join("messages"), self.delta_messages);
@@ -197,7 +189,9 @@ mod tests {
                 bump_counter(&self.stats_dir.join("bytes_tx"), self.delta_tx);
                 bump_counter(&self.stats_dir.join("bytes_rx"), self.delta_rx);
                 bump_counter(&self.stats_dir.join("errors"), self.delta_errors);
-                return Ok(*res);
+                let mut out = *res;
+                out.opcode = tx[0];
+                return Ok(out);
             }
             match &self.result {
                 Err(TransportError::TimedOut { path, operation }) => {
@@ -265,48 +259,52 @@ mod tests {
     }
 
     #[test]
-    fn verifies_exact_0x03_status_probe_and_delta() {
-        let root = setup_mock_sysfs("ok", Some("spidev"), Some("4096"));
-        let sys = root.join("sys");
-        let stats_dir = sys.join("devices/spi-ELAN7001:00/statistics");
-        let probe = MockStatusProbe {
-            stats_dir,
-            result: Ok(StatusTransferResult {
-                raw_status: 0x81,
-                bytes_transferred: 3,
-                elapsed: Duration::from_micros(120),
-                preflight_config: SpidevConfig {
-                    mode32: 0,
-                    bits_per_word: 8,
-                    lsb_first: false,
-                    max_speed_hz: 12_000_000,
-                },
-            }),
-            delta_messages: 1,
-            delta_transfers: 2,
-            delta_bytes: 3,
-            delta_tx: 2,
-            delta_rx: 1,
-            delta_errors: 0,
-            observed_tx: RefCell::new(None),
-        };
+    fn verifies_exact_info_probes_independently_for_0x03_0x08_0x09_0x0a() {
+        for (opcode, raw_value) in [(0x03, 0x41), (0x08, 0x4F), (0x09, 0x4F), (0x0A, 0x20)] {
+            let root = setup_mock_sysfs(&format!("ok_{opcode:02x}"), Some("spidev"), Some("4096"));
+            let sys = root.join("sys");
+            let stats_dir = sys.join("devices/spi-ELAN7001:00/statistics");
+            let probe = MockInfoProbe {
+                stats_dir,
+                result: Ok(InfoTransferResult {
+                    opcode,
+                    raw_value,
+                    bytes_transferred: 3,
+                    elapsed: Duration::from_micros(120),
+                    preflight_config: SpidevConfig {
+                        mode32: 0,
+                        bits_per_word: 8,
+                        lsb_first: false,
+                        max_speed_hz: 12_000_000,
+                    },
+                }),
+                delta_messages: 1,
+                delta_transfers: 2,
+                delta_bytes: 3,
+                delta_tx: 2,
+                delta_rx: 1,
+                delta_errors: 0,
+                observed_tx: RefCell::new(None),
+            };
 
-        let report = run_stage1b_status_probe(
-            &SysfsRoot::new(&sys),
-            &Stage1aTargets::default(),
-            &probe,
-            [0x03, 0xFF],
-            Duration::from_millis(50),
-        )
-        .expect("probe should succeed");
+            let report = run_stage1b_info_probe(
+                &SysfsRoot::new(&sys),
+                &Stage1aTargets::default(),
+                &probe,
+                [opcode, 0xFF],
+                Duration::from_millis(50),
+            )
+            .expect("probe should succeed");
 
-        assert_eq!(*probe.observed_tx.borrow(), Some([0x03, 0xFF]));
-        assert_eq!(report.transfer.raw_status, 0x81);
-        assert_eq!(report.transfer.bytes_transferred, 3);
-        assert!(report.delta_verification.exact_match);
-        assert!(report.warnings.is_empty());
+            assert_eq!(*probe.observed_tx.borrow(), Some([opcode, 0xFF]));
+            assert_eq!(report.transfer.opcode, opcode);
+            assert_eq!(report.transfer.raw_value, raw_value);
+            assert_eq!(report.transfer.bytes_transferred, 3);
+            assert!(report.delta_verification.exact_match);
+            assert!(report.warnings.is_empty());
 
-        let _ = fs::remove_dir_all(&root);
+            let _ = fs::remove_dir_all(&root);
+        }
     }
 
     #[test]
@@ -314,10 +312,11 @@ mod tests {
         let root = setup_mock_sysfs("mismatch", Some("spidev"), Some("4096"));
         let sys = root.join("sys");
         let stats_dir = sys.join("devices/spi-ELAN7001:00/statistics");
-        let probe = MockStatusProbe {
+        let probe = MockInfoProbe {
             stats_dir,
-            result: Ok(StatusTransferResult {
-                raw_status: 0x00,
+            result: Ok(InfoTransferResult {
+                opcode: 0x08,
+                raw_value: 0x00,
                 bytes_transferred: 3,
                 elapsed: Duration::from_millis(100),
                 preflight_config: SpidevConfig {
@@ -336,11 +335,11 @@ mod tests {
             observed_tx: RefCell::new(None),
         };
 
-        let report = run_stage1b_status_probe(
+        let report = run_stage1b_info_probe(
             &SysfsRoot::new(&sys),
             &Stage1aTargets::default(),
             &probe,
-            [0x03, 0xFF],
+            [0x08, 0xFF],
             Duration::from_millis(50),
         )
         .expect("report returns mismatch diagnostics");
@@ -353,9 +352,9 @@ mod tests {
     }
 
     #[test]
-    fn rejects_wrong_driver_and_propagates_timeout() {
+    fn rejects_wrong_driver_disallowed_opcode_and_propagates_timeout() {
         let root_wrong = setup_mock_sysfs("wrongdrv", Some("otherdrv"), Some("4096"));
-        let probe_dummy = MockStatusProbe {
+        let probe_dummy = MockInfoProbe {
             stats_dir: root_wrong.join("sys/devices/spi-ELAN7001:00/statistics"),
             result: Err(TransportError::TimedOut {
                 path: PathBuf::from("/dev/spidev0.0"),
@@ -369,11 +368,11 @@ mod tests {
             delta_errors: 0,
             observed_tx: RefCell::new(None),
         };
-        let err = run_stage1b_status_probe(
+        let err = run_stage1b_info_probe(
             &SysfsRoot::new(root_wrong.join("sys")),
             &Stage1aTargets::default(),
             &probe_dummy,
-            [0x03, 0xFF],
+            [0x09, 0xFF],
             Duration::from_millis(50),
         )
         .unwrap_err();
@@ -381,15 +380,28 @@ mod tests {
         let _ = fs::remove_dir_all(&root_wrong);
 
         let root_ok = setup_mock_sysfs("timeout", Some("spidev"), Some("4096"));
-        let err = run_stage1b_status_probe(
+        let err = run_stage1b_info_probe(
             &SysfsRoot::new(root_ok.join("sys")),
             &Stage1aTargets::default(),
             &probe_dummy,
-            [0x03, 0xFF],
+            [0x0A, 0xFF],
             Duration::from_millis(50),
         )
         .unwrap_err();
         assert!(matches!(err, TransportError::TimedOut { .. }));
+
+        // Disallowed opcode fails before touching sysfs or probe.
+        *probe_dummy.observed_tx.borrow_mut() = None;
+        let err = run_stage1b_info_probe(
+            &SysfsRoot::new(root_ok.join("sys")),
+            &Stage1aTargets::default(),
+            &probe_dummy,
+            [0x40, 0xFF],
+            Duration::from_millis(50),
+        )
+        .unwrap_err();
+        assert!(matches!(err, TransportError::SafetyCheckFailed { .. }));
+        assert_eq!(*probe_dummy.observed_tx.borrow(), None);
         let _ = fs::remove_dir_all(&root_ok);
     }
 }

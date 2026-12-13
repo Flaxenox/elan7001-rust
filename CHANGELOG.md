@@ -7,7 +7,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
-- Stage 1B Phase 1 gated `0x03` SPI status probe infrastructure (`probe-status` subcommand, not yet executed on hardware):
+- Stage 1B Phase 2 independently selectable geometry & version probes (`probe-height` `0x08`, `probe-width` `0x09`, `probe-version` `0x0A`, not yet executed on hardware):
+  - Generalized `Stage1bReadCommand` (`0x03`, `0x08`, `0x09`, `0x0A` only) with source-code-derived decoders (`raw + 1`, `(raw & 0x70) >> 4`) clearly separated from hardware-confirmed raw bytes.
+  - Strict opcode allowlist (`0x03 | 0x08 | 0x09 | 0x0A`) and `tx[1] == 0xFF` validation in `SpiInfoProbe` / `LinuxSpiInfoProbe`; each command executes individually without batch automation.
+  - Documented live Stage 1B Phase 1 `0x03` probe result (`0x41`, `+1` message, `+2` transfers, `+3` bytes, `0` errors, `0` timeouts) and confirmed vs. hypothesized bit meanings.
+- Stage 1B Phase 1 gated `0x03` SPI status probe infrastructure (`probe-status` subcommand, verified on X415EA):
   - `Stage1bPhase1Command::ReadSpiStatus` in `elan7001-protocol` (single-variant enum; `0x08`, `0x09`, `0x0A`, `reg | 0x40`, and mutating opcodes remain disabled).
   - `SpiIocTransfer`, `spi_ioc_message()`, `SpiStatusProbe` / `LinuxSpiStatusProbe`, and `run_stage1b_status_probe()` in `elan7001-transport` using `SPI_IOC_MESSAGE(2)` (`TX [0x03, 0xFF]`, `RX 1 byte`, `cs_change = 0`), preflight validation, byte-count validation, and exact `+1 message, +2 transfers, +3 bytes` statistics delta verification.
   - Mocked unit tests for `SPI_IOC_MESSAGE` encoding, `0x03` opcode guard, exact delta pass/mismatch detection, slow transfer warnings, wrong-driver preflight rejection, `TimedOut` propagation, and `probe-status` CLI formatting.

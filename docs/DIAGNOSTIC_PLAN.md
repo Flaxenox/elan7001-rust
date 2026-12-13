@@ -52,12 +52,21 @@ Implemented in `elan7001-transport` (`sysfs`, `spidev`, `hidraw`, `hid_descripto
 
 Stage 1A hardware-confirmed `SPI mode 0`, `8 bits/word`, `MSB-first`, `12,000,000 Hz`, and `spidev.bufsiz = 4096`. Because every Stage 1B command uses at most `3` bytes (`<= 4096` with >1300x headroom), Stage 1B requires **no** `spidev.bufsiz` change and **no** chunk splitting.
 
-### Current Implementation Status: Phase 1 Gate Ready (Not Executed)
-- **Implemented:** `elan7001-cli probe-status` (`Stage1bPhase1Command::ReadSpiStatus` only).
-- **Disabled:** `0x08` (height), `0x09` (width), `0x0A` (version), and `reg | 0x40` (`0x00..=0x3F`) are NOT implemented or dispatchable yet.
+### Observed Stage 1B Phase 1 Result (`0x03` Status — Hardware-Confirmed)
+- **Observed response:** `0x41` (`0b0100_0001`, decimal `65`).
+- **Exact transfer delta:** `+1` message, `+2` transfers (`+3` bytes: `+2` TX, `+1` RX), `0` errors, `0` timeouts.
+- **Interpretation:** Confirms live SPI communication with the ELAN silicon at `12 MHz` Mode `0` (not `0x00`/`0xFF`), with Bit 2 (`0x04`, image/line ready) clear. Bit 0 (`0x01`) and Bit 6 (`0x40`) meanings remain hypotheses until verified in controlled later phases.
+
+### Current Implementation Status: Phase 2 Geometry & Version Gate Ready (Not Executed)
+- **Implemented (Independently Selectable, Single-Command Execution Only):**
+  - `elan7001-cli probe-status` (`0x03` only)
+  - `elan7001-cli probe-height` (`0x08` only)
+  - `elan7001-cli probe-width` (`0x09` only)
+  - `elan7001-cli probe-version` (`0x0A` only)
+- **Disabled:** Register reads (`reg | 0x40`), `0x07` page-select writes, `0x31` software resets, `0x04` calibration, `0x01`/`0x10` capture, `reg | 0x80` register writes, and `HIDIOCSFEATURE` remain absent/disabled.
 - **Safety Guarantees:**
-  - `tx[0]` is checked to equal `0x03`; non-`0x03` opcodes fail with `SafetyCheckFailed`.
-  - Uses a single `SPI_IOC_MESSAGE(2)` ioctl (`xfer[0]` TX `[0x03, 0xFF]` with `cs_change = 0`, `xfer[1]` RX `1` byte with `cs_change = 0`).
+  - `tx[0]` is allowlist-checked (`0x03 | 0x08 | 0x09 | 0x0A` with `tx[1] == 0xFF`); any other opcode fails with `SafetyCheckFailed`.
+  - Uses a single `SPI_IOC_MESSAGE(2)` ioctl per command (`xfer[0]` TX `[cmd, 0xFF]` with `cs_change = 0`, `xfer[1]` RX `1` byte with `cs_change = 0`).
   - Preflight verifies `spi-ELAN7001:00`, `driver == "spidev"`, `mode == 0`, `bits_per_word == 8`, `max_speed_hz > 0`, and `bufsiz >= 2`.
   - Postflight verifies kernel byte return (`3`) and exact statistics delta (`+1` message, `+2` transfers, `+3` bytes, `+2` TX, `+1` RX, `0` errors, `0` timedout).
 

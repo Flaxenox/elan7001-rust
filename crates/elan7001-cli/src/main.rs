@@ -1,7 +1,8 @@
 //! CLI entry point for `elan7001-rust`.
 //!
-//! Stage 1A implements zero-traffic `diagnose`. Stage 1B Phase 1 adds the
-//! strictly gated `probe-status` (`0x03` SPI status read ONLY).
+//! Stage 1A implements zero-traffic `diagnose`. Stage 1B Phases 1 & 2 implement
+//! independently selectable read-only info probes (`probe-status`,
+//! `probe-height`, `probe-width`, `probe-version`).
 
 #![forbid(unsafe_code)]
 
@@ -10,14 +11,15 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use elan7001_protocol::{
-    Stage1bPhase1Command, VerificationLevel, EXPECTED_ACPI_HID, EXPECTED_HIDRAW_DEV_NODE,
-    EXPECTED_SPIDEV_DEV_NODE, EXPECTED_SPI_DEVICE_NAME, EXPECTED_TOUCHPAD_PID,
-    EXPECTED_TOUCHPAD_VID, SOURCE_HID_RESET_REPORT_COUNT, SOURCE_HID_RESET_REPORT_ID,
-    SOURCE_MIN_HV_SPIDEV_BUFSIZ, SOURCE_VENDOR_USAGE_PAGE,
+    decode_source_dimension_plus_one, decode_source_ic_version_nibble, Stage1bReadCommand,
+    VerificationLevel, EXPECTED_ACPI_HID, EXPECTED_HIDRAW_DEV_NODE, EXPECTED_SPIDEV_DEV_NODE,
+    EXPECTED_SPI_DEVICE_NAME, EXPECTED_TOUCHPAD_PID, EXPECTED_TOUCHPAD_VID,
+    SOURCE_HID_RESET_REPORT_COUNT, SOURCE_HID_RESET_REPORT_ID, SOURCE_MIN_HV_SPIDEV_BUFSIZ,
+    SOURCE_STATUS_BIT_DATA_READY, SOURCE_VENDOR_USAGE_PAGE,
 };
 use elan7001_transport::{
-    run_stage1a_diagnose, run_stage1b_status_probe, LinuxHidrawProbe, LinuxSpiStatusProbe,
-    LinuxSpidevProbe, Stage1aReport, Stage1aTargets, Stage1bStatusReport, SysfsRoot,
+    run_stage1a_diagnose, run_stage1b_info_probe, LinuxHidrawProbe, LinuxSpiInfoProbe,
+    LinuxSpidevProbe, Stage1aReport, Stage1aTargets, Stage1bInfoReport, SysfsRoot,
 };
 
 fn main() -> ExitCode {
@@ -33,29 +35,26 @@ fn main() -> ExitCode {
             print!("{}", format_stage1a_report(&report));
             ExitCode::SUCCESS
         }
-        Ok(CliCommand::ProbeStatus) => {
-            let cmd = Stage1bPhase1Command::ReadSpiStatus;
-            match run_stage1b_status_probe(
-                &SysfsRoot::default(),
-                &Stage1aTargets::default(),
-                &LinuxSpiStatusProbe,
-                cmd.tx_bytes(),
-                Duration::from_millis(50),
-            ) {
-                Ok(report) => {
-                    print!("{}", format_stage1b_status_report(&report));
-                    if report.delta_verification.exact_match {
-                        ExitCode::SUCCESS
-                    } else {
-                        ExitCode::from(1)
-                    }
-                }
-                Err(err) => {
-                    eprintln!("error: Stage 1B Phase 1 status probe failed: {err}");
+        Ok(CliCommand::Probe(cmd)) => match run_stage1b_info_probe(
+            &SysfsRoot::default(),
+            &Stage1aTargets::default(),
+            &LinuxSpiInfoProbe,
+            cmd.tx_bytes(),
+            Duration::from_millis(50),
+        ) {
+            Ok(report) => {
+                print!("{}", format_stage1b_info_report(cmd, &report));
+                if report.delta_verification.exact_match {
+                    ExitCode::SUCCESS
+                } else {
                     ExitCode::from(1)
                 }
             }
-        }
+            Err(err) => {
+                eprintln!("error: Stage 1B probe '{}' failed: {err}", cmd.label());
+                ExitCode::from(1)
+            }
+        },
         Ok(CliCommand::Help) => {
             println!("{}", usage_text());
             ExitCode::SUCCESS
@@ -70,7 +69,7 @@ fn main() -> ExitCode {
 #[derive(Debug, PartialEq, Eq)]
 enum CliCommand {
     Diagnose,
-    ProbeStatus,
+    Probe(Stage1bReadCommand),
     Help,
 }
 
@@ -78,18 +77,32 @@ fn parse_args(args: &[String]) -> Result<CliCommand, String> {
     match args {
         [] => Err("missing subcommand".to_string()),
         [arg] if arg == "diagnose" => Ok(CliCommand::Diagnose),
-        [arg] if arg == "probe-status" => Ok(CliCommand::ProbeStatus),
+        [arg] if arg == "probe-status" => Ok(CliCommand::Probe(Stage1bReadCommand::ReadSpiStatus)),
+        [arg] if arg == "probe-height" => Ok(CliCommand::Probe(Stage1bReadCommand::ReadRawHeight)),
+        [arg] if arg == "probe-width" => Ok(CliCommand::Probe(Stage1bReadCommand::ReadRawWidth)),
+        [arg] if arg == "probe-version" => {
+            Ok(CliCommand::Probe(Stage1bReadCommand::ReadRawVersion))
+        }
         [arg] if arg == "--help" || arg == "-h" || arg == "help" => Ok(CliCommand::Help),
         [other, ..] => Err(format!("unknown or unsupported argument '{other}'")),
     }
 }
 
 fn usage_text() -> &'static str {
-    "elan7001-cli (Stage 1A / Stage 1B Phase 1)\n\n\
-     USAGE:\n    elan7001-cli diagnose\n    elan7001-cli probe-status\n    elan7001-cli --help\n\n\
+    "elan7001-cli (Stage 1A / Stage 1B Phases 1 & 2)\n\n\
+     USAGE:\n    \
+       elan7001-cli diagnose\n    \
+       elan7001-cli probe-status\n    \
+       elan7001-cli probe-height\n    \
+       elan7001-cli probe-width\n    \
+       elan7001-cli probe-version\n    \
+       elan7001-cli --help\n\n\
      SUBCOMMANDS:\n    \
-       diagnose      Zero-traffic sysfs, spidev, and hidraw inspection (Stage 1A)\n    \
-       probe-status  Gated 0x03 SPI status query ONLY via SPI_IOC_MESSAGE(2) (Stage 1B Phase 1)"
+       diagnose       Zero-traffic sysfs, spidev, and hidraw inspection (Stage 1A)\n    \
+       probe-status   Single 0x03 SPI status query via SPI_IOC_MESSAGE(2)\n    \
+       probe-height   Single 0x08 raw height query via SPI_IOC_MESSAGE(2)\n    \
+       probe-width    Single 0x09 raw width query via SPI_IOC_MESSAGE(2)\n    \
+       probe-version  Single 0x0A raw IC version query via SPI_IOC_MESSAGE(2)"
 }
 
 fn format_stage1a_report(report: &Stage1aReport) -> String {
@@ -486,15 +499,17 @@ fn format_stage1a_report(report: &Stage1aReport) -> String {
     out
 }
 
-fn format_stage1b_status_report(report: &Stage1bStatusReport) -> String {
+fn format_stage1b_info_report(cmd: Stage1bReadCommand, report: &Stage1bInfoReport) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "=== ELAN7001 Stage 1B Phase 1 Gated Status Probe (0x03 ONLY) ==="
+        "=== ELAN7001 Stage 1B Gated Single-Command Probe: {} ===",
+        cmd.label()
     );
     let _ = writeln!(
         out,
-        "Safety boundary: ONLY SPI_IOC_MESSAGE(2) 0x03 status read; 0x08/0x09/0x0A/reg/reset/calib/HID disabled.\n"
+        "Safety boundary: SINGLE SPI_IOC_MESSAGE(2) opcode 0x{:02X} ONLY; reg/reset/calib/HID/capture disabled.\n",
+        cmd.opcode()
     );
 
     let _ = writeln!(out, "--- 1. Preflight Verification ---");
@@ -521,20 +536,57 @@ fn format_stage1b_status_report(report: &Stage1bStatusReport) -> String {
         report.transfer.preflight_config.max_speed_hz,
     );
 
-    let _ = writeln!(out, "\n--- 2. Raw 0x03 Status Response ---");
+    let _ = writeln!(out, "\n--- 2. Raw 0x{:02X} Response ---", cmd.opcode());
     let _ = writeln!(
         out,
-        "  [{}] Framing: SPI_IOC_MESSAGE(2) TX=[0x03, 0xFF] (cs_change=0) -> RX 1 byte",
-        VerificationLevel::SourceCodeDerived
+        "  [{}] Framing: SPI_IOC_MESSAGE(2) TX=[0x{:02X}, 0xFF] (cs_change=0) -> RX 1 byte",
+        VerificationLevel::SourceCodeDerived,
+        cmd.opcode()
     );
     let _ = writeln!(
         out,
-        "  [{}] Raw status byte: 0x{:02X} (binary 0b{:08b}, dec {})",
+        "  [{}] Raw response byte: 0x{:02X} (binary 0b{:08b}, dec {})",
         VerificationLevel::HardwareConfirmed,
-        report.transfer.raw_status,
-        report.transfer.raw_status,
-        report.transfer.raw_status
+        report.transfer.raw_value,
+        report.transfer.raw_value,
+        report.transfer.raw_value
     );
+    match cmd {
+        Stage1bReadCommand::ReadSpiStatus => {
+            let ready = (report.transfer.raw_value & SOURCE_STATUS_BIT_DATA_READY) != 0;
+            let _ = writeln!(
+                out,
+                "  [{}] elanspi.c interpretation: bit2 (0x04 data-ready) = {ready}; other bits unverified on target hardware",
+                VerificationLevel::SourceCodeDerived
+            );
+        }
+        Stage1bReadCommand::ReadRawHeight => {
+            let _ = writeln!(
+                out,
+                "  [{}] elanspi.c interpretation: raw + 1 = {} (0x{:02X}) [note: v0 sensors may omit +1]",
+                VerificationLevel::SourceCodeDerived,
+                decode_source_dimension_plus_one(report.transfer.raw_value),
+                decode_source_dimension_plus_one(report.transfer.raw_value)
+            );
+        }
+        Stage1bReadCommand::ReadRawWidth => {
+            let _ = writeln!(
+                out,
+                "  [{}] elanspi.c interpretation: raw + 1 = {} (0x{:02X}) [note: v0 sensors may omit +1]",
+                VerificationLevel::SourceCodeDerived,
+                decode_source_dimension_plus_one(report.transfer.raw_value),
+                decode_source_dimension_plus_one(report.transfer.raw_value)
+            );
+        }
+        Stage1bReadCommand::ReadRawVersion => {
+            let _ = writeln!(
+                out,
+                "  [{}] elanspi.c interpretation: (raw & 0x70) >> 4 = {} (applies to 80x80 / 64x88 sensors)",
+                VerificationLevel::SourceCodeDerived,
+                decode_source_ic_version_nibble(report.transfer.raw_value)
+            );
+        }
+    }
     let _ = writeln!(
         out,
         "  [{}] Kernel bytes transferred: {} | elapsed: {:?}",
@@ -597,13 +649,6 @@ fn format_stage1b_status_report(report: &Stage1bStatusReport) -> String {
         );
     }
 
-    let _ = writeln!(
-        out,
-        "\n  [{}] Note: bit meanings of 0x{:02X} remain unverified on this hardware until subsequent gated checks",
-        VerificationLevel::Unknown,
-        report.transfer.raw_status
-    );
-
     out
 }
 
@@ -611,8 +656,8 @@ fn format_stage1b_status_report(report: &Stage1bStatusReport) -> String {
 mod tests {
     use super::*;
     use elan7001_transport::{
-        parse_hid_report_descriptor, HidSysfsMetadata, SpiStatisticsDelta, SpiStatisticsSnapshot,
-        SpiSysfsMetadata, SpidevConfig, StatusDeltaVerification, StatusTransferResult,
+        parse_hid_report_descriptor, HidSysfsMetadata, InfoDeltaVerification, InfoTransferResult,
+        SpiStatisticsDelta, SpiStatisticsSnapshot, SpiSysfsMetadata, SpidevConfig,
     };
     use std::path::PathBuf;
 
@@ -624,7 +669,19 @@ mod tests {
         );
         assert_eq!(
             parse_args(&["probe-status".to_string()]),
-            Ok(CliCommand::ProbeStatus)
+            Ok(CliCommand::Probe(Stage1bReadCommand::ReadSpiStatus))
+        );
+        assert_eq!(
+            parse_args(&["probe-height".to_string()]),
+            Ok(CliCommand::Probe(Stage1bReadCommand::ReadRawHeight))
+        );
+        assert_eq!(
+            parse_args(&["probe-width".to_string()]),
+            Ok(CliCommand::Probe(Stage1bReadCommand::ReadRawWidth))
+        );
+        assert_eq!(
+            parse_args(&["probe-version".to_string()]),
+            Ok(CliCommand::Probe(Stage1bReadCommand::ReadRawVersion))
         );
         assert_eq!(parse_args(&["--help".to_string()]), Ok(CliCommand::Help));
         assert!(parse_args(&[]).is_err());
@@ -696,8 +753,8 @@ mod tests {
     }
 
     #[test]
-    fn formats_stage1b_status_report_with_raw_byte_and_delta() {
-        let report = Stage1bStatusReport {
+    fn formats_stage1b_info_reports_with_raw_bytes_and_source_notes() {
+        let report = Stage1bInfoReport {
             spidev_path: PathBuf::from("/dev/spidev0.0"),
             spi_sysfs: SpiSysfsMetadata {
                 spidev_name: "spidev0.0".to_string(),
@@ -711,8 +768,9 @@ mod tests {
                 controller_uevent: Default::default(),
             },
             stats_before: SpiStatisticsSnapshot::default(),
-            transfer: StatusTransferResult {
-                raw_status: 0x81,
+            transfer: InfoTransferResult {
+                opcode: 0x08,
+                raw_value: 0x4F,
                 bytes_transferred: 3,
                 elapsed: Duration::from_micros(95),
                 preflight_config: SpidevConfig {
@@ -733,7 +791,7 @@ mod tests {
                 timedout: 0,
                 non_zero_deltas: Default::default(),
             },
-            delta_verification: StatusDeltaVerification {
+            delta_verification: InfoDeltaVerification {
                 expected_messages: 1,
                 expected_transfers: 2,
                 expected_bytes: 3,
@@ -745,8 +803,9 @@ mod tests {
             warnings: Vec::new(),
         };
 
-        let rendered = format_stage1b_status_report(&report);
-        assert!(rendered.contains("0x81 (binary 0b10000001, dec 129)"));
+        let rendered = format_stage1b_info_report(Stage1bReadCommand::ReadRawHeight, &report);
+        assert!(rendered.contains("0x4F (binary 0b01001111, dec 79)"));
+        assert!(rendered.contains("[SOURCE-CODE-DERIVED] elanspi.c interpretation: raw + 1 = 80"));
         assert!(rendered.contains("messages=+1, transfers=+2, bytes=+3 (tx=+2/rx=+1)"));
         assert!(rendered.contains("exact_match=true"));
     }

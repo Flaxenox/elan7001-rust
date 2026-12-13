@@ -2,8 +2,8 @@
 
 Independent userspace Linux fingerprint driver in **Rust** for the **ELAN7001** SPI fingerprint sensor (targeted on the **ASUS VivoBook X415EA**), without depending on `libfprint` or `fprintd`.
 
-> **Development Status:** **Phase 1B (Phase 1 Gate) — `0x03` Status Probe Implemented (Awaiting Execution)**  
-> Stage 1A zero-traffic diagnostics are complete and verified (`SPI mode 0`, `8 bits/word`, `MSB-first`, `12,000,000 Hz`, `spidev.bufsiz=4096`, `HIDIOCGRAWINFO 0018:04F3:3128`, `384`-byte HID descriptor with Feature Report `0x0E`, `zero_traffic=true`). Stage 1B Phase 1 adds the gated `elan7001-cli probe-status` (`0x03` ONLY via `SPI_IOC_MESSAGE(2)`), keeping `0x08`, `0x09`, `0x0A`, and register reads disabled until the user runs the first status probe.
+> **Development Status:** **Phase 1B (Phase 2 Gate) — `0x03` Verified (`0x41`); Geometry/Version Probes Ready**  
+> Stage 1A zero-traffic diagnostics and Stage 1B Phase 1 (`0x03` status probe → **`0x41`**, `+1` message, `+2` transfers, `+3` bytes, `0` errors, `0` timeouts) succeeded on the target ASUS VivoBook X415EA. Stage 1B Phase 2 adds independently selectable `probe-height` (`0x08`), `probe-width` (`0x09`), and `probe-version` (`0x0A`) commands (awaiting user execution). Register reads, resets, calibration, capture, and HID writes remain disabled.
 
 ---
 
@@ -46,13 +46,16 @@ cargo run --release -p elan7001-cli -- diagnose
 ```
 - Opens `/dev/spidev0.0` and `/dev/hidraw5` strictly `O_RDONLY`, invokes only `SPI_IOC_RD_*` and `HIDIOCG*` ioctls, and verifies `zero_traffic=true` via before/after SPI statistics.
 
-### Stage 1B Phase 1 (`0x03` Status Probe Only — Requires User Authorization)
+### Stage 1B Phase 1 & Phase 2 (Gated Single-Command Read Probes — Requires User Authorization)
 ```bash
-sudo cargo run --release -p elan7001-cli -- probe-status
+sudo cargo run --release -p elan7001-cli -- probe-status   # 0x03 (verified: 0x41)
+sudo cargo run --release -p elan7001-cli -- probe-height   # 0x08 only
+sudo cargo run --release -p elan7001-cli -- probe-width    # 0x09 only
+sudo cargo run --release -p elan7001-cli -- probe-version  # 0x0A only
 ```
-- Executes **only** `Stage1bPhase1Command::ReadSpiStatus` (`0x03`) via a single `SPI_IOC_MESSAGE(2)` (`TX [0x03, 0xFF]`, `RX 1 byte`, `cs_change=0`).
+- Each subcommand executes **only** its single `SPI_IOC_MESSAGE(2)` transfer (`TX [cmd, 0xFF]`, `RX 1 byte`, `cs_change=0`), never batching commands automatically.
 - Verifies preflight topology (`spi-ELAN7001:00`, `driver=spidev`, `mode=0`, `8 bpw`, `max_speed_hz > 0`, `bufsiz >= 2`), kernel transfer byte count (`3`), and exact statistics delta (`+1` message, `+2` transfers, `+3` bytes, `0` errors, `0` timeouts).
-- All other opcodes (`0x08`, `0x09`, `0x0A`, `reg | 0x40`, resets, calibration, page select, capture, `HIDIOCSFEATURE`) remain disabled.
+- All other opcodes (`reg | 0x40`, resets, calibration, page select, capture, `HIDIOCSFEATURE`) remain disabled.
 
 ---
 

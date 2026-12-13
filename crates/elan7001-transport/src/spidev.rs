@@ -142,48 +142,63 @@ fn read_spidev_config_from_fd(fd: i32, dev_path: &Path) -> Result<SpidevConfig, 
     })
 }
 
-/// Result of a gated Stage 1B Phase 1 `0x03` SPI status transfer.
+/// Result of a gated Stage 1B single-byte SPI device-info transfer (`0x03`, `0x08`, `0x09`, `0x0A`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StatusTransferResult {
-    pub raw_status: u8,
+pub struct InfoTransferResult {
+    pub opcode: u8,
+    pub raw_value: u8,
     pub bytes_transferred: usize,
     pub elapsed: Duration,
     pub preflight_config: SpidevConfig,
 }
 
-/// Trait abstracting the gated Stage 1B Phase 1 `0x03` SPI status query.
-pub trait SpiStatusProbe {
-    fn read_status_0x03(
-        &self,
-        dev_path: &Path,
-        tx: [u8; 2],
-        max_bufsiz: usize,
-    ) -> Result<StatusTransferResult, TransportError>;
+/// Validates that a Stage 1B command matches the strict read-only device-info allowlist.
+pub fn validate_stage1b_info_tx(tx: [u8; 2]) -> Result<(), TransportError> {
+    if !matches!(tx[0], 0x03 | 0x08 | 0x09 | 0x0A) {
+        return Err(TransportError::SafetyCheckFailed {
+            detail: format!(
+                "Stage 1B permits only allowlisted info opcodes (0x03/0x08/0x09/0x0A), got 0x{:02X}",
+                tx[0]
+            ),
+        });
+    }
+    if tx[1] != 0xFF {
+        return Err(TransportError::SafetyCheckFailed {
+            detail: format!(
+                "Stage 1B device-info dummy byte must be 0xFF, got 0x{:02X}",
+                tx[1]
+            ),
+        });
+    }
+    Ok(())
 }
 
-/// Linux `spidev` implementation of the Stage 1B Phase 1 `0x03` status query.
-///
-/// Uses a single `SPI_IOC_MESSAGE(2)` ioctl (`xfer[0]` TX 2 bytes with `cs_change = 0`,
-/// `xfer[1]` RX 1 byte with `cs_change = 0`) and validates preflight configuration,
-/// buffer bounds, and returned byte count.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct LinuxSpiStatusProbe;
-
-impl SpiStatusProbe for LinuxSpiStatusProbe {
-    fn read_status_0x03(
+/// Trait abstracting gated Stage 1B single-command SPI device-info queries.
+pub trait SpiInfoProbe {
+    fn read_info_byte(
         &self,
         dev_path: &Path,
         tx: [u8; 2],
         max_bufsiz: usize,
-    ) -> Result<StatusTransferResult, TransportError> {
-        if tx[0] != 0x03 {
-            return Err(TransportError::SafetyCheckFailed {
-                detail: format!(
-                    "Stage 1B Phase 1 permits only 0x03 status opcode, got 0x{:02X}",
-                    tx[0]
-                ),
-            });
-        }
+    ) -> Result<InfoTransferResult, TransportError>;
+}
+
+/// Linux `spidev` implementation of gated Stage 1B single-command device-info reads.
+///
+/// Uses a single `SPI_IOC_MESSAGE(2)` ioctl (`xfer[0]` TX 2 bytes with `cs_change = 0`,
+/// `xfer[1]` RX 1 byte with `cs_change = 0`) and validates opcode allowlist, preflight
+/// configuration, buffer bounds, and returned byte count.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LinuxSpiInfoProbe;
+
+impl SpiInfoProbe for LinuxSpiInfoProbe {
+    fn read_info_byte(
+        &self,
+        dev_path: &Path,
+        tx: [u8; 2],
+        max_bufsiz: usize,
+    ) -> Result<InfoTransferResult, TransportError> {
+        validate_stage1b_info_tx(tx)?;
         if max_bufsiz < tx.len() {
             return Err(TransportError::SafetyCheckFailed {
                 detail: format!(
@@ -196,7 +211,7 @@ impl SpiStatusProbe for LinuxSpiStatusProbe {
             .read(true)
             .write(true)
             .open(dev_path)
-            .map_err(|e| TransportError::from_io(dev_path, "opening spidev for status probe", e))?;
+            .map_err(|e| TransportError::from_io(dev_path, "opening spidev for info probe", e))?;
         let fd = file.as_raw_fd();
 
         let preflight_config = read_spidev_config_from_fd(fd, dev_path)?;
@@ -270,8 +285,9 @@ impl SpiStatusProbe for LinuxSpiStatusProbe {
             });
         }
 
-        Ok(StatusTransferResult {
-            raw_status: rx_byte,
+        Ok(InfoTransferResult {
+            opcode: tx[0],
+            raw_value: rx_byte,
             bytes_transferred,
             elapsed,
             preflight_config,
@@ -311,10 +327,18 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_status_opcode_in_phase1_probe() {
-        let err = LinuxSpiStatusProbe
-            .read_status_0x03(Path::new("/dev/null"), [0x08, 0xFF], 4096)
-            .unwrap_err();
+    fn enforces_stage1b_info_opcode_allowlist_and_dummy_byte() {
+        for opcode in [0x03, 0x08, 0x09, 0x0A] {
+            assert!(validate_stage1b_info_tx([opcode, 0xFF]).is_ok());
+        }
+        // Reject capture, calib, page select, swreset, reg read/write, and bad dummy byte.
+        for bad_opcode in [0x01, 0x04, 0x07, 0x10, 0x31, 0x40, 0x57, 0x80] {
+            let err = LinuxSpiInfoProbe
+                .read_info_byte(Path::new("/dev/null"), [bad_opcode, 0xFF], 4096)
+                .unwrap_err();
+            assert!(matches!(err, TransportError::SafetyCheckFailed { .. }));
+        }
+        let err = validate_stage1b_info_tx([0x08, 0x00]).unwrap_err();
         assert!(matches!(err, TransportError::SafetyCheckFailed { .. }));
     }
 }

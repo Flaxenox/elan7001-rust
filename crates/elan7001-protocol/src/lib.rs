@@ -59,35 +59,48 @@ pub const SOURCE_HID_RESET_REPORT_COUNT: u32 = 4;
 /// per `libfprint/drivers/elanspi.c` and `libfprint/fpi-spi-transfer.c`.
 pub const SOURCE_MIN_HV_SPIDEV_BUFSIZ: usize = 16_642;
 
-/// Stage 1B Phase 1 gated read-only command set.
+/// Stage 1B gated read-only device-info command set (Phases 1 & 2).
 ///
-/// Only the `0x03` SPI status read is enabled. Geometry (`0x08`, `0x09`),
-/// version (`0x0A`), register reads (`reg | 0x40`), and all mutating commands
+/// Only single-byte device-info reads (`0x03`, `0x08`, `0x09`, `0x0A`) are
+/// permitted. Register reads (`reg | 0x40`) and all mutating commands
 /// (`0x01`, `0x04`, `0x07`, `0x31`, `reg | 0x80`) remain intentionally absent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Stage1bPhase1Command {
-    /// Read SPI Status (`0x03`) via `SPI_IOC_MESSAGE(2)`:
-    /// `xfer[0]` TX `[0x03, 0xFF]` (2 bytes), `xfer[1]` RX 1 byte.
+pub enum Stage1bReadCommand {
+    /// Phase 1: Read SPI Status (`0x03`) via `SPI_IOC_MESSAGE(2)` (`[0x03, 0xFF]` -> 1 RX byte).
     ReadSpiStatus,
+    /// Phase 2: Read Raw Sensor Height (`0x08`) via `SPI_IOC_MESSAGE(2)` (`[0x08, 0xFF]` -> 1 RX byte).
+    ReadRawHeight,
+    /// Phase 2: Read Raw Sensor Width (`0x09`) via `SPI_IOC_MESSAGE(2)` (`[0x09, 0xFF]` -> 1 RX byte).
+    ReadRawWidth,
+    /// Phase 2: Read Raw IC Version (`0x0A`) via `SPI_IOC_MESSAGE(2)` (`[0x0A, 0xFF]` -> 1 RX byte).
+    ReadRawVersion,
 }
 
-impl Stage1bPhase1Command {
+impl Stage1bReadCommand {
     pub const fn opcode(self) -> u8 {
         match self {
             Self::ReadSpiStatus => 0x03,
+            Self::ReadRawHeight => 0x08,
+            Self::ReadRawWidth => 0x09,
+            Self::ReadRawVersion => 0x0A,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ReadSpiStatus => "SPI Status (0x03)",
+            Self::ReadRawHeight => "Raw Sensor Height (0x08)",
+            Self::ReadRawWidth => "Raw Sensor Width (0x09)",
+            Self::ReadRawVersion => "Raw IC Version (0x0A)",
         }
     }
 
     pub const fn tx_bytes(self) -> [u8; 2] {
-        match self {
-            Self::ReadSpiStatus => [0x03, 0xFF],
-        }
+        [self.opcode(), 0xFF]
     }
 
     pub const fn rx_len(self) -> usize {
-        match self {
-            Self::ReadSpiStatus => 1,
-        }
+        1
     }
 
     pub const fn expected_total_bytes(self) -> usize {
@@ -102,6 +115,23 @@ impl Stage1bPhase1Command {
         2
     }
 }
+
+/// Source-code-derived dimension decoding (`elanspi.c:963,971`): `raw + 1`.
+/// Note: some v0 sensors report `height + 1` / `width + 1` directly and require
+/// subtracting 1 in `elanspi_determine_sensor`; treat raw bytes as primary.
+pub const fn decode_source_dimension_plus_one(raw: u8) -> u16 {
+    (raw as u16) + 1
+}
+
+/// Source-code-derived IC version nibble extraction (`elanspi.c:370`):
+/// `(raw_version & 0x70) >> 4` (for `0x50x0x50` / `0x40x0x58` sensors).
+pub const fn decode_source_ic_version_nibble(raw: u8) -> u8 {
+    (raw & 0x70) >> 4
+}
+
+/// Confirmed bit mask in `0x03` SPI status (`elanspi.c:485,764`):
+/// Bit 2 (`0x04`) indicates image/line data is ready to read via `0x10`.
+pub const SOURCE_STATUS_BIT_DATA_READY: u8 = 0x04;
 
 #[cfg(test)]
 mod tests {
@@ -121,13 +151,29 @@ mod tests {
     }
 
     #[test]
-    fn stage1b_phase1_only_defines_0x03_status_framing() {
-        let cmd = Stage1bPhase1Command::ReadSpiStatus;
-        assert_eq!(cmd.opcode(), 0x03);
-        assert_eq!(cmd.tx_bytes(), [0x03, 0xFF]);
-        assert_eq!(cmd.rx_len(), 1);
-        assert_eq!(cmd.expected_total_bytes(), 3);
-        assert_eq!(cmd.expected_messages(), 1);
-        assert_eq!(cmd.expected_transfers(), 2);
+    fn stage1b_read_commands_only_expose_allowlisted_info_opcodes() {
+        let cases = [
+            (Stage1bReadCommand::ReadSpiStatus, 0x03),
+            (Stage1bReadCommand::ReadRawHeight, 0x08),
+            (Stage1bReadCommand::ReadRawWidth, 0x09),
+            (Stage1bReadCommand::ReadRawVersion, 0x0A),
+        ];
+        for (cmd, opcode) in cases {
+            assert_eq!(cmd.opcode(), opcode);
+            assert_eq!(cmd.tx_bytes(), [opcode, 0xFF]);
+            assert_eq!(cmd.rx_len(), 1);
+            assert_eq!(cmd.expected_total_bytes(), 3);
+            assert_eq!(cmd.expected_messages(), 1);
+            assert_eq!(cmd.expected_transfers(), 2);
+        }
+    }
+
+    #[test]
+    fn source_derived_decoders_match_elanspi_c() {
+        // eFSA80SC expected raw values: 0x4F -> 80, version nibble 0x20 -> 2
+        assert_eq!(decode_source_dimension_plus_one(0x4F), 80);
+        assert_eq!(decode_source_dimension_plus_one(0xFF), 256);
+        assert_eq!(decode_source_ic_version_nibble(0x20), 2);
+        assert_eq!(decode_source_ic_version_nibble(0xA3), 2);
     }
 }
