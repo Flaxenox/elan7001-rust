@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/elan7001-transport",
+    "crates/elan7001-protocol",
+    "crates/elan7001-capture",
+    "crates/elan7001-matcher",
+    "crates/elan7001-cli",
+]
+
+[workspace.package]
+version = "0.1.0-alpha.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Flaxenox/elan7001-rust"
+rust-version = "1.75"

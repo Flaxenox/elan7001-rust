@@ -2,8 +2,8 @@
 
 Independent userspace Linux fingerprint driver in **Rust** for the **ELAN7001** SPI fingerprint sensor (targeted on the **ASUS VivoBook X415EA**), without depending on `libfprint` or `fprintd`.
 
-> **Development Status:** **Phase 0 — Hardware & Protocol Research Complete (Pre-Implementation)**  
-> No speculative SPI commands or driver code have been written yet. Current deliverables consist of verified hardware/protocol research, root-cause analysis of upstream `libfprint` failures, proposed crate architecture, and a read-only diagnostic plan.
+> **Development Status:** **Phase 1A — Zero-Traffic Hardware Diagnostics Complete**  
+> The modular 5-crate Rust workspace builds cleanly, passes `cargo test --workspace` (12 unit tests), `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo fmt --all -- --check`, and runs `elan7001-cli diagnose` with verified `zero_traffic=true` (`messages=+0, transfers=+0, bytes=+0`). Awaiting explicit approval before Stage 1B (read-only SPI probe).
 
 ---
 
@@ -38,7 +38,22 @@ See [docs/HARDWARE.md](docs/HARDWARE.md) for full sysfs, HID descriptor, and SPI
 
 ---
 
-## Proposed Rust Workspace Structure
+## Stage 1A Diagnostic Usage & Safety Boundaries
+
+```bash
+cargo run --release -p elan7001-cli -- diagnose
+```
+
+Stage 1A enforces strict zero-traffic safety boundaries:
+- Opens `/dev/spidev0.0` and `/dev/hidraw5` strictly `O_RDONLY` (never `O_RDWR`).
+- Queries only read-only ioctls (`SPI_IOC_RD_MODE32`, `SPI_IOC_RD_BITS_PER_WORD`, `SPI_IOC_RD_LSB_FIRST`, `SPI_IOC_RD_MAX_SPEED_HZ`, `HIDIOCGRAWINFO`, `HIDIOCGRDESCSIZE`, `HIDIOCGRDESC`).
+- Never defines or invokes `SPI_IOC_MESSAGE`, `HIDIOCSFEATURE`, SPI writes, resets, calibration, or image capture.
+- Snapshots `/sys/bus/spi/devices/spi-ELAN7001:00/statistics/` before and after inspection to verify `zero_traffic=true`.
+- Reports `PermissionDenied` explicitly without escalating privileges.
+
+---
+
+## Workspace Structure
 
 ```text
 elan7001-rust/
@@ -53,11 +68,11 @@ elan7001-rust/
 │   ├── RESEARCH_REPORT.md      # Phase 0 research report & upstream analysis
 │   └── DIAGNOSTIC_PLAN.md      # Safe, read-only diagnostic execution plan
 └── crates/
-    ├── elan7001-transport/     # Linux spidev/hidraw ioctl & sysfs/udev discovery
-    ├── elan7001-protocol/      # ELAN SPI command/register encoding & state machine
-    ├── elan7001-capture/       # Calibration, bg subtraction, finger detection, normalization
-    ├── elan7001-matcher/       # Feature extraction & matching (isolated from transport)
-    └── elan7001-cli/           # Diagnostic, capture, enroll & verify CLI
+    ├── elan7001-transport/     # Linux spidev/hidraw read-only ioctls, sysfs, HID descriptor parser
+    ├── elan7001-protocol/      # Verification classifications & source-derived constants (no TX cmds yet)
+    ├── elan7001-capture/       # Image acquisition boundary (scaffold)
+    ├── elan7001-matcher/       # Feature extraction & matching boundary (scaffold)
+    └── elan7001-cli/           # Stage 1A zero-traffic `diagnose` CLI
 ```
 
 ---

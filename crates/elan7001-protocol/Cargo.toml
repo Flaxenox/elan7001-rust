@@ -1,0 +1,10 @@
+[package]
+name = "elan7001-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "ELAN7001 protocol types, verification classifications, and known source references"
+
+[dependencies]

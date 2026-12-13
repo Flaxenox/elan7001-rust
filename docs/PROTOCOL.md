@@ -1,7 +1,7 @@
 # ELAN7001 SPI Protocol Reference
 
 > **Verification Policy:** Every command, register, and behavior in this document is explicitly categorized as either:
-> - **Verified on Target Hardware** (directly observed via live device communication on X415EA — *currently none, pending Phase 1*),
+> - **Verified on Target Hardware** (directly observed via live sysfs or device interfaces on X415EA — Stage 1A covers zero-traffic sysfs/ioctl verification only; live SPI bus traffic awaits Stage 1B),
 > - **Source-Verified in Upstream/Community Drivers** (confirmed in `libfprint` `elanspi.c`/`elanspi.h`, `mincrmatt12/elan-spi-fingerprint`, and downstream patches, **not yet verified live on X415EA**), or
 > - **Unverified / Speculative** (requires hardware verification before use in production code).
 
@@ -24,7 +24,7 @@
 
 | Operation | Payload | Status | Notes |
 |---|---|---|---|
-| `HIDIOCSFEATURE(5)` on `/dev/hidraw5` | `[0x0E, 0x00, 0x00, 0x00, 0x00]` | **Descriptor Verified on Target / Execution Unverified** | Report ID `0x0E` (4-byte feature) exists in `ASUE1301:00 04F3:3128` HID report descriptor. `proto/main.cpp` sleeps 20 ms after reset; `elanspi.c` does not. |
+| `HIDIOCSFEATURE(5)` on `/dev/hidraw5` | `[0x0E, 0x00, 0x00, 0x00, 0x00]` | **Descriptor Verified on Target / Execution Unverified** | `elan7001-cli diagnose` parsed the live `384`-byte sysfs `report_descriptor` (`7` collections, `26` fields) and confirmed `Report ID 0x0E` (`UsagePage=0xFF00`, `usages=[0x01, 0xC5]`, `8` bits × `4`, `0..=255`) inside the `Application` collection (`0x0001`). `proto/main.cpp` sleeps 20 ms after reset; `elanspi.c` does not. |
 
 ---
 

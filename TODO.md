@@ -8,12 +8,19 @@
 - [x] Analyze `journalctl` and SPI statistics to diagnose `timed out waiting for image`.
 - [x] Document verified vs. unverified protocol details and safe diagnostic plan.
 
-## Phase 1: Safe Read-Only Diagnostics (Next — Awaiting Approval)
-- [ ] Scaffold Rust workspace (`elan7001-transport`, `elan7001-protocol`, `elan7001-cli`, etc.).
-- [ ] Implement zero-bus-traffic sysfs & `spidev` ioctl inspector (`SPI_IOC_RD_MODE32`, `SPI_IOC_RD_BITS_PER_WORD`, `SPI_IOC_RD_MAX_SPEED_HZ`, `SPI_IOC_RD_LSB_FIRST`, `bufsiz`).
-- [ ] Implement read-only `hidraw` descriptor/info check (`HIDIOCGRAWINFO`, `HIDIOCGRDESCSIZE`, `HIDIOCGRDESC`) verifying `04F3:3128` without writing feature reports.
-- [ ] Implement strictly read-only SPI sensor identification probe (`0x03` status, `0x08` height, `0x09` width, `0x0A` version, read-only register dump `0x00..0x3F` using `reg | 0x40` with NO register writes, NO `0x31` swreset, and NO HID reset first).
+## Phase 1A: Zero-Traffic Hardware Diagnostics (Completed)
+- [x] Scaffold 5-crate Rust workspace (`elan7001-transport`, `elan7001-protocol`, `elan7001-capture`, `elan7001-matcher`, `elan7001-cli`).
+- [x] Implement zero-bus-traffic sysfs & `spidev` ioctl inspector (`SPI_IOC_RD_MODE32`, `SPI_IOC_RD_BITS_PER_WORD`, `SPI_IOC_RD_MAX_SPEED_HZ`, `SPI_IOC_RD_LSB_FIRST`, `bufsiz`).
+- [x] Implement read-only `hidraw` descriptor/info check (`HIDIOCGRAWINFO`, `HIDIOCGRDESCSIZE`, `HIDIOCGRDESC`) and pure-Rust HID descriptor parser identifying UsagePage `0xFF00` / Feature Report `0x0E`.
+- [x] Implement `elan7001-cli diagnose` output distinguishing `HARDWARE-CONFIRMED`, `SOURCE-CODE-DERIVED`, and `UNKNOWN` items.
+- [x] Add unit tests with mocked sysfs trees, mocked ioctl probes, and HID descriptor fixtures (`cargo test`, `cargo clippy`, and `cargo fmt --check` all pass).
+- [x] Install host C linker (`gcc` / `build-essential`) and verify `cargo test --workspace` + unprivileged `cargo run --release -p elan7001-cli -- diagnose` (`zero_traffic=true`).
+- [x] Commit (`feat: add zero-traffic hardware diagnostics`) and push Milestone 1A.
+
+## Phase 1B: Read-Only SPI Sensor Probe (Next — Wait for Explicit Approval)
+- [ ] Optional: run Stage 1A `diagnose` with authorized privilege (or scoped udev ACL) to read `SPI_IOC_RD_*` and `HIDIOCG*` ioctl values on `/dev/spidev0.0` and `/dev/hidraw5`.
 - [ ] Inspect ACPI DSDT `_CRS` for `\_SB_.PC00.SPI0.FPRT` (read-only) to check SPI speed/mode and any GPIO resources.
+- [ ] Implement strictly read-only SPI sensor identification probe (`0x03` status, `0x08` height, `0x09` width, `0x0A` version, read-only register dump `0x00..0x3F` using `reg | 0x40` with NO register writes, NO `0x31` swreset, and NO HID reset first).
 - [ ] Update `docs/PROTOCOL.md`, `docs/HARDWARE.md`, `KNOWN_ISSUES.md`, and `CHANGELOG.md` with observed diagnostic outputs.
 
 ## Phase 2: Controlled Reset & Calibration Verification

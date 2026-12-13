@@ -63,11 +63,13 @@ Note: `2 * (4 * 4096 + 256) = 33,280` bytes, matching two `16,640`-byte reads (`
 
 ## 3. Touchpad & Companion HID Interface
 
-- **Sysfs HID Device:** `/sys/bus/hid/devices/0018:04F3:3128.0006`
+- **Sysfs HID Device:** `/sys/bus/hid/devices/0018:04F3:3128.0006` (`/sys/devices/pci0000:00/0000:00:15.1/i2c_designware.1/i2c-1/i2c-ASUE1301:00/0018:04F3:3128.0006`)
 - **HID_ID:** `0018:000004F3:00003128` (Bus `0x18` = I2C, Vendor `0x04F3` = Elan Microelectronics, Product `0x3128`)
 - **HID_NAME:** `ASUE1301:00 04F3:3128`
 - **Kernel Driver:** `hid-multitouch`
 - **Hidraw Node:** `/dev/hidraw5` (`crw------- root:root`)
+- **Class Link:** `/sys/class/hidraw/hidraw5/device -> ../../../0018:04F3:3128.0006`
+- **Report Descriptor Size:** `384` bytes (`/sys/bus/hid/devices/0018:04F3:3128.0006/report_descriptor`, mode `0444`; parsed by `elan7001-cli diagnose` into `7` collections and `26` report fields)
 
 ### 3.1 Observed Vendor-Defined HID Feature Report (`0x0E`)
 From `/sys/bus/hid/devices/0018:04F3:3128.0006/report_descriptor` starting at byte offset `0x42`:
@@ -83,4 +85,4 @@ From `/sys/bus/hid/devices/0018:04F3:3128.0006/report_descriptor` starting at by
 B1 02       Feature (Data, Variable, Absolute)
 C0          End Collection
 ```
-This confirms the touchpad controller firmware exposes a 4-byte vendor feature report at Report ID `0x0E` (5 bytes total on `HIDIOCSFEATURE(5)` including report ID), matching the hardware reset mechanism used in `libfprint`'s `elanspi.c`.
+This confirms the touchpad controller firmware exposes a 4-byte vendor feature report (`usages=[0x01, 0xC5]`, `report_size=8`, `report_count=4`, `logical_range=0..=255`) at Report ID `0x0E` (5 bytes total on `HIDIOCSFEATURE(5)` including report ID) on `UsagePage=0xFF00` inside the enclosing Mouse `Application` collection (`UsagePage=0x0001`), matching the hardware reset mechanism used in `libfprint`'s `elanspi.c`.

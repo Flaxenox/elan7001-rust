@@ -42,16 +42,23 @@
 ## 2. Hardware Communication Issues & Blockers
 
 ### BLK-001: Root / Device Node Permissions for `/dev/spidev0.0` and `/dev/hidraw5`
-- **Status:** `ACTIVE BLOCKER` (for unprivileged userspace testing)
-- **Details:** Both `/dev/spidev0.0` (`crw------- root:root`) and `/dev/hidraw5` (`crw------- root:root`) are root-only by default.
+- **Status:** `ACTIVE BLOCKER` (Confirmed in unprivileged Stage 1A run)
+- **Details:** Both `/dev/spidev0.0` (`crw------- root:root`) and `/dev/hidraw5` (`crw------- root:root`) are root-only by default. Running `elan7001-cli diagnose` unprivileged explicitly reported:
+  - `permission denied while opening spidev read-only on '/dev/spidev0.0' (missing OS privilege/ACL)`
+  - `permission denied while opening hidraw read-only on '/dev/hidraw5' (missing OS privilege/ACL)`
 - **Potential Fixes:**
   - Run diagnostic binary with explicit user-authorized privilege (`sudo`) during Phase 1, or create a scoped udev rule matching `SUBSYSTEM=="spidev", ATTRS{modalias}=="acpi:ELAN7001:"` (avoiding blanket `0666` on all `hidraw*` devices, which would expose keyboard/touchpad input).
-- **Testing Status:** Pending Milestone 1 diagnostic execution.
+- **Testing Status:** Confirmed in Stage 1A (`elan7001-cli diagnose`); sysfs metadata and HID report descriptor (`0444`) remain readable without root.
 
 ### BLK-002: ACPI `SpiSerialBusV2` Parameters Not Exposed Directly in Sysfs
 - **Status:** `ACTIVE BLOCKER` (Verification pending via `SPI_IOC_RD_*` ioctls)
-- **Details:** `/sys/firmware/acpi/tables/DSDT` is `0400 root:root`, and `/sys/bus/spi/devices/spi-ELAN7001:00/` does not expose `max_speed_hz`, `mode`, or `bits_per_word` as sysfs text files.
-- **Resolution Path:** Query `SPI_IOC_RD_MODE32`, `SPI_IOC_RD_LSB_FIRST`, `SPI_IOC_RD_BITS_PER_WORD`, and `SPI_IOC_RD_MAX_SPEED_HZ` on `/dev/spidev0.0` in Milestone 1 (zero SPI bus traffic).
+- **Details:** `/sys/firmware/acpi/tables/DSDT` is `0400 root:root`, and `/sys/bus/spi/devices/spi-ELAN7001:00/` does not expose `max_speed_hz`, `mode`, or `bits_per_word` as sysfs text files. Unprivileged `SPI_IOC_RD_*` queries were blocked by `BLK-001`.
+- **Resolution Path:** Run `elan7001-cli diagnose` with user-authorized privilege or inspect DSDT in a subsequent authorized step.
+
+### BLK-003: Missing System C Linker (`cc` / `gcc`) Blocks Native Binary Linking
+- **Status:** `[RESOLVED]` (2026-12-13)
+- **Details:** `rustc 1.100.1` and `cargo 1.100.1` initially failed to link binaries because `gcc`/`build-essential` was not installed (`error: linker 'cc' not found`).
+- **Resolution & Verification:** Host C build toolchain was installed by the user. `cargo test --workspace` (12 unit tests), `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all -- --check`, and `cargo run --release -p elan7001-cli -- diagnose` all executed and passed.
 
 ---
 

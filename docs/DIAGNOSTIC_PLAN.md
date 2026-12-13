@@ -4,9 +4,24 @@
 
 ---
 
-## Stage 1A — Zero-Bus-Traffic System & Device Inspection
+## Stage 1A — Zero-Traffic System & Device Inspection (Verified Complete)
 
-Implement a Rust diagnostic subcommand (`elan7001-cli diag sys`) that performs **zero SPI or HID write/transfer traffic**:
+Implemented in `elan7001-transport` (`sysfs`, `spidev`, `hidraw`, `hid_descriptor`, `diagnose`) and invoked via `cargo run --release -p elan7001-cli -- diagnose`.
+
+### Observed Stage 1A Execution Results (Unprivileged)
+- **Zero-traffic verified:** `messages=+0, transfers=+0, bytes=+0 (tx=+0/rx=+0), zero_traffic=true`.
+- **Sysfs SPI/ACPI verified:** `/dev/spidev0.0` → `spi-ELAN7001:00` (`driver=spidev`, `modalias=acpi:ELAN7001:`, `bufsiz=4096`), host `intel-lpss` (`8086:A0AA`, subsys `1043:17D2`), ACPI `ELAN7001:00` (`\_SB_.PC00.SPI0.FPRT`, `status=15`).
+- **Sysfs HID & Descriptor verified:** `/dev/hidraw5` → `0018:04F3:3128.0006` (`hid-multitouch`, `ASUE1301:00 04F3:3128`), `384`-byte `report_descriptor` parsed (`7` collections, `26` fields) confirming Feature Report `0x0E` (`UsagePage=0xFF00`, `usages=[1, 197]`, `8` bits × `4`, `0..=255`) inside `Application` (`0x0001`).
+- **Expected Permission Limitations:** Opening `/dev/spidev0.0` (`SPI_IOC_RD_*`) and `/dev/hidraw5` (`HIDIOCG*`) without root returned explicit `PermissionDenied` errors.
+
+### Enforced Safety Boundaries
+- Device nodes (`/dev/spidev0.0`, `/dev/hidraw5`) are opened strictly `O_RDONLY` (`read(true).write(false)`).
+- `SPI_IOC_MESSAGE` and `HIDIOCSFEATURE` are not defined, linked, or invoked anywhere in the workspace.
+- No SPI writes, no HID feature reports, no resets, no calibration, and no image capture are performed.
+- If `open()` returns `EACCES`/`EPERM`, the exact `PermissionDenied` error and path are reported without privilege escalation.
+- SPI statistics (`/sys/bus/spi/devices/spi-ELAN7001:00/statistics/`) are snapshotted before and after inspection to confirm `zero_traffic=true`.
+
+### Collected Checks
 
 1. **Sysfs & Udev Topology Verification:**
    - Verify `/sys/bus/acpi/devices/ELAN7001:00` (`status == 15`, `path`, `modalias`).

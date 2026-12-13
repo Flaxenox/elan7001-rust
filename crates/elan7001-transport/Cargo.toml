@@ -1,0 +1,10 @@
+[package]
+name = "elan7001-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Linux userspace spidev, hidraw, and sysfs transport layer for ELAN7001"
+
+[dependencies]
