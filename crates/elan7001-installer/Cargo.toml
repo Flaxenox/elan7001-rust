@@ -1,0 +1,14 @@
+[package]
+name = "elan7001-installer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "TUI and CLI installer for the native ELAN7001 libfprint-2 TOD driver"
+
+[dependencies]
+crossterm = "0.28"
+elan7001-protocol = { path = "../elan7001-protocol" }
+elan7001-transport = { path = "../elan7001-transport" }
+ratatui = "0.28"

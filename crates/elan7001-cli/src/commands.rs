@@ -685,6 +685,28 @@ fn open_calibrated_session(
     Ok((spi, cfg, report))
 }
 
+fn print_calibration_summary(cal: &elan7001_capture::CalibrationReport) {
+    println!(
+        "Sensor calibrated: identity=0x{:02X} ({}x{}), init_status=0x{:02X}, post_reset=0x{:02X}, hid_reset={}, gdac=0x{:03X} (iters={}, search_mean={}, bg_mean={}, bg_std={:.1}, bg_inter_std={:.1}, frame_spread={}, bg_range={}..{}, bg_frames={})",
+        cal.identity.sensor_id,
+        cal.identity.width,
+        cal.identity.height,
+        cal.initial_status,
+        cal.post_reset_status,
+        cal.hid_reset_issued,
+        cal.gdac_final,
+        cal.gdac_iterations,
+        cal.gdac_search_mean,
+        cal.bg_stats.mean,
+        cal.bg_stats.std_dev,
+        cal.bg_stats.interior_std_dev,
+        cal.bg_stats.frame_mean_spread,
+        cal.bg_stats.min,
+        cal.bg_stats.max,
+        cal.bg_stats.frames_averaged
+    );
+}
+
 fn write_u16_le_dump(path: &Path, pixels: &[u16], overwrite: bool) -> Result<(), String> {
     let mut bytes = Vec::with_capacity(pixels.len() * 2);
     for px in pixels {
@@ -733,6 +755,7 @@ pub fn run_capture_raw(opts: &CaptureRawOptions<'_>) -> ExitCode {
         .ok();
 
     let _ = opts.no_smooth; // Retained as CLI flag for backwards compatibility; default is unsmoothed.
+    eprintln!("Calibrating ELAN7001 sensor — keep finger OFF sensor...");
     let (mut spi, cfg, cal) = match open_calibrated_session(opts.allow_hid_reset, false) {
         Ok(res) => res,
         Err(msg) => {
@@ -742,18 +765,7 @@ pub fn run_capture_raw(opts: &CaptureRawOptions<'_>) -> ExitCode {
         }
     };
 
-    println!(
-        "Sensor calibrated: identity=0x{:02X} ({}x{}), init_status=0x{:02X}, post_reset=0x{:02X}, hid_reset={}, gdac=0x{:03X} (iters={}, mean={})",
-        cal.identity.sensor_id,
-        cal.identity.width,
-        cal.identity.height,
-        cal.initial_status,
-        cal.post_reset_status,
-        cal.hid_reset_issued,
-        cal.gdac_final,
-        cal.gdac_iterations,
-        cal.gdac_mean
-    );
+    print_calibration_summary(&cal);
 
     if let Some(bg_path) = opts.bg_out {
         if let Err(err) = write_u16_le_dump(bg_path, &cal.background_frame.pixels, opts.overwrite) {
@@ -861,6 +873,7 @@ pub fn run_enroll_hw(
         _ => {}
     }
 
+    eprintln!("Calibrating ELAN7001 sensor — keep finger OFF sensor...");
     let (mut spi, cfg, cal) = match open_calibrated_session(allow_hid_reset, false) {
         Ok(res) => res,
         Err(msg) => {
@@ -868,6 +881,7 @@ pub fn run_enroll_hw(
             return ExitCode::from(1);
         }
     };
+    print_calibration_summary(&cal);
 
     let mut tpl = EnrollmentTemplate::new(user, finger);
     let mut session = CaptureSession::new(&mut spi);
@@ -877,9 +891,24 @@ pub fn run_enroll_hw(
         let deadline = Instant::now() + Duration::from_secs(12);
         loop {
             match session.capture_and_process_frame(&cfg, Some(&cal.background_frame)) {
-                Ok((_raw, processed, presence, _stats)) => {
+                Ok((_raw, _processed, presence, _stats)) => {
                     if presence == FingerPresence::Fingerprint {
-                        match extract_sample(&processed, QualityConfig::default()) {
+                        std::thread::sleep(Duration::from_millis(120));
+                        let settled = match session
+                            .capture_and_process_frame(&cfg, Some(&cal.background_frame))
+                        {
+                            Ok(frame) => frame,
+                            Err(err) => {
+                                eprintln!("error: settling capture failed during enroll: {err}");
+                                return ExitCode::from(1);
+                            }
+                        };
+
+                        if settled.2 != FingerPresence::Fingerprint {
+                            continue;
+                        }
+
+                        match extract_sample(&settled.1, QualityConfig::default()) {
                             Ok(sample) => {
                                 println!(
                                     "  Captured sample {idx}/{samples_target}: {} keypoints",
@@ -974,6 +1003,7 @@ pub fn run_verify_hw(
         },
     };
 
+    eprintln!("Calibrating ELAN7001 sensor — keep finger OFF sensor...");
     let (mut spi, cfg, cal) = match open_calibrated_session(allow_hid_reset, false) {
         Ok(res) => res,
         Err(msg) => {
@@ -981,6 +1011,7 @@ pub fn run_verify_hw(
             return ExitCode::from(1);
         }
     };
+    print_calibration_summary(&cal);
 
     eprintln!(
         "Place enrolled finger ({}) for user '{user}' on ELAN7001 sensor...",
@@ -990,47 +1021,81 @@ pub fn run_verify_hw(
     let mut session = CaptureSession::new(&mut spi);
     loop {
         match session.capture_and_process_frame(&cfg, Some(&cal.background_frame)) {
-            Ok((_raw, processed, presence, _stats)) => {
+            Ok((_raw, _processed, presence, _stats)) => {
                 if presence == FingerPresence::Fingerprint {
-                    if let Ok(probe) = extract_sample(&processed, QualityConfig::default()) {
-                        let mcfg = MatcherConfig {
-                            min_inliers,
-                            ..Default::default()
+                    let mcfg = MatcherConfig {
+                        min_inliers,
+                        ..Default::default()
+                    };
+                    let mut best_overall: Option<(String, elan7001_matcher::DetailedMatchResult)> =
+                        None;
+
+                    for attempt in 1..=3 {
+                        std::thread::sleep(Duration::from_millis(120));
+
+                        let settled = match session
+                            .capture_and_process_frame(&cfg, Some(&cal.background_frame))
+                        {
+                            Ok(frame) => frame,
+                            Err(err) => {
+                                eprintln!("error: settling capture failed during verify: {err}");
+                                return ExitCode::from(1);
+                            }
                         };
-                        let mut best_finger = String::new();
-                        let mut best_res: Option<elan7001_matcher::DetailedMatchResult> = None;
+
+                        if settled.2 != FingerPresence::Fingerprint {
+                            break;
+                        }
+
+                        let probe = match extract_sample(&settled.1, QualityConfig::default()) {
+                            Ok(sample) => sample,
+                            Err(err) => {
+                                eprintln!("  Unusable verification frame {attempt}/3 ({err})");
+                                continue;
+                            }
+                        };
+
                         for tpl in &templates {
                             let res = verify_probe(&probe, tpl, mcfg);
-                            let replace_best = match &best_res {
+
+                            let is_match = matches!(res.outcome, MatchOutcome::Match { .. });
+
+                            let replace_best = match &best_overall {
                                 None => true,
-                                Some(prev) => res.inliers > prev.inliers,
+                                Some((_, prev)) => res.inliers > prev.inliers,
                             };
+
                             if replace_best {
-                                best_finger = tpl.finger.clone();
-                                best_res = Some(res);
+                                best_overall = Some((tpl.finger.clone(), res.clone()));
                             }
-                            if matches!(
-                                best_res.as_ref().map(|r| r.outcome),
-                                Some(MatchOutcome::Match { .. })
-                            ) {
-                                break;
+
+                            if is_match {
+                                println!(
+                                    "Verify {user}/{}: {:?} (inliers={}, putative={}, mean_cos={:.3}, rot={:.1} deg, best_sample={})",
+                                    tpl.finger,
+                                    res.outcome,
+                                    res.inliers,
+                                    res.putative_pairs,
+                                    res.mean_inlier_cosine,
+                                    res.estimated_rotation_deg,
+                                    res.best_sample_index
+                                );
+                                return ExitCode::SUCCESS;
                             }
                         }
-                        if let Some(res) = best_res {
-                            println!(
-                                "Verify {user}/{best_finger}: {:?} (inliers={}, putative={}, mean_cos={:.3}, rot={:.1} deg, best_sample={})",
-                                res.outcome,
-                                res.inliers,
-                                res.putative_pairs,
-                                res.mean_inlier_cosine,
-                                res.estimated_rotation_deg,
-                                res.best_sample_index
-                            );
-                            return match res.outcome {
-                                MatchOutcome::Match { .. } => ExitCode::SUCCESS,
-                                MatchOutcome::NoMatch { .. } => ExitCode::from(1),
-                            };
-                        }
+                    }
+
+                    if let Some((best_finger, res)) = best_overall {
+                        println!(
+                            "Verify {user}/{best_finger}: {:?} (inliers={}, putative={}, mean_cos={:.3}, rot={:.1} deg, best_sample={})",
+                            res.outcome,
+                            res.inliers,
+                            res.putative_pairs,
+                            res.mean_inlier_cosine,
+                            res.estimated_rotation_deg,
+                            res.best_sample_index
+                        );
+                        return ExitCode::from(1);
                     }
                 }
                 if Instant::now() >= deadline {

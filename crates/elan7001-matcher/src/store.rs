@@ -257,7 +257,7 @@ impl TemplateStore {
     }
 }
 
-fn serialize_template(tpl: &EnrollmentTemplate) -> String {
+pub fn serialize_template(tpl: &EnrollmentTemplate) -> String {
     let mut out = String::new();
     out.push_str(MAGIC_HEADER);
     out.push('\n');
@@ -285,7 +285,7 @@ fn serialize_template(tpl: &EnrollmentTemplate) -> String {
     out
 }
 
-fn deserialize_template(text: &str) -> Result<EnrollmentTemplate, StoreError> {
+pub fn deserialize_template(text: &str) -> Result<EnrollmentTemplate, StoreError> {
     let mut lines = text.lines();
     let header = lines
         .next()

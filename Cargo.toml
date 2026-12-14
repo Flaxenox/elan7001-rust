@@ -7,6 +7,8 @@ members = [
     "crates/elan7001-matcher",
     "crates/elan7001-cli",
     "crates/elan7001-pam",
+    "crates/elan7001-tod",
+    "crates/elan7001-installer",
 ]
 
 [workspace.package]

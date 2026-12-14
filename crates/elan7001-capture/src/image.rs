@@ -602,4 +602,49 @@ mod tests {
         assert_eq!(norm[3200], 99);
         assert_eq!(*norm.iter().max().unwrap(), 255);
     }
+
+    #[test]
+    fn contaminated_background_pedestal_causes_unclear_or_empty_classification() {
+        // Construct a valid finger frame (~3000 empty baseline + 200..3000 ridge modulation).
+        let mut raw_pixels = Vec::with_capacity(EFSA80SC_PIXEL_COUNT);
+        let mut empty_bg = Vec::with_capacity(EFSA80SC_PIXEL_COUNT);
+        let mut partial_hover_bg = Vec::with_capacity(EFSA80SC_PIXEL_COUNT);
+        let mut firm_finger_bg = Vec::with_capacity(EFSA80SC_PIXEL_COUNT);
+
+        for y in 0..EFSA80SC_HEIGHT {
+            for x in 0..EFSA80SC_WIDTH {
+                let col_ramp = if x < 8 { (8 - x) * 150 } else { 0 };
+                let base = 2950 + col_ramp;
+                let ridge = if ((x + y) / 4) % 2 == 0 { 3000 } else { 300 };
+                let fg_px = (base + ridge) as u16;
+                raw_pixels.push(fg_px);
+                empty_bg.push(base as u16);
+                // ~35% pixels higher than raw valleys (simulates partial hover/shifted pedestal).
+                let hover_offset = if x < 28 { 1200 } else { 0 };
+                partial_hover_bg.push((base + hover_offset) as u16);
+                // Pedestal captured with a firmer finger press than probe.
+                firm_finger_bg.push((base + 3500) as u16);
+            }
+        }
+
+        let fg = raw_frame_efsa80sc(raw_pixels).unwrap();
+        let bg_clean = raw_frame_efsa80sc(empty_bg).unwrap();
+        let bg_hover = raw_frame_efsa80sc(partial_hover_bg).unwrap();
+        let bg_firm = raw_frame_efsa80sc(firm_finger_bg).unwrap();
+
+        let corr_clean = correct_with_bg(&fg, Some(&bg_clean)).unwrap();
+        let (pres_clean, stats_clean) = classify_finger_presence(&corr_clean, true);
+        assert_eq!(pres_clean, FingerPresence::Fingerprint);
+        assert_eq!(stats_clean.invalid_percent, 0);
+
+        let corr_hover = correct_with_bg(&fg, Some(&bg_hover)).unwrap();
+        let (pres_hover, stats_hover) = classify_finger_presence(&corr_hover, true);
+        assert!(stats_hover.invalid_percent >= 15);
+        assert_eq!(pres_hover, FingerPresence::Unclear);
+
+        let corr_firm = correct_with_bg(&fg, Some(&bg_firm)).unwrap();
+        let (pres_firm, stats_firm) = classify_finger_presence(&corr_firm, true);
+        assert_eq!(stats_firm.invalid_percent, 100);
+        assert_eq!(pres_firm, FingerPresence::Empty);
+    }
 }

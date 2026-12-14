@@ -7,7 +7,7 @@ use elan7001_capture::ProcessedFrame;
 use crate::preprocess::{assess_quality, local_ridge_normalize, QualityConfig, QualityError};
 
 pub const DESCRIPTOR_LEN: usize = 72;
-pub const MAX_KEYPOINTS_PER_SAMPLE: usize = 64;
+pub const MAX_KEYPOINTS_PER_SAMPLE: usize = 96;
 
 /// A single local fingerprint keypoint with an L2-normalized rotation-aligned descriptor
 /// (`3x3` spatial grid × `8` orientation bins = `72` floats).
@@ -91,7 +91,7 @@ pub fn extract_sample(
     }
 
     // Shi-Tomasi minimum-eigenvalue corner response over a 5x5 structure-tensor window.
-    let border = 8usize;
+    let border = 5usize;
     if w <= border * 2 || h <= border * 2 {
         return Ok(FingerprintSample {
             width: frame.width,
@@ -141,22 +141,37 @@ pub fn extract_sample(
                 }
             }
             if is_max {
-                candidates.push((x, y, val));
+                let mut fx = x as f32;
+                let mut fy = y as f32;
+                if x > border && x + 1 < w - border && y > border && y + 1 < h - border {
+                    let left = response[y * w + x - 1];
+                    let right = response[y * w + x + 1];
+                    let up = response[(y - 1) * w + x];
+                    let down = response[(y + 1) * w + x];
+                    let dx_den = left - 2.0 * val + right;
+                    if dx_den.abs() > 1e-6 {
+                        fx += (0.5 * (left - right) / dx_den).clamp(-0.5, 0.5);
+                    }
+                    let dy_den = up - 2.0 * val + down;
+                    if dy_den.abs() > 1e-6 {
+                        fy += (0.5 * (up - down) / dy_den).clamp(-0.5, 0.5);
+                    }
+                }
+                candidates.push((fx, fy, x, y, val));
             }
         }
     }
 
-    candidates.sort_by(|a, b| b.2.total_cmp(&a.2));
+    candidates.sort_by(|a, b| b.4.total_cmp(&a.4));
     candidates.truncate(MAX_KEYPOINTS_PER_SAMPLE);
 
     let mut keypoints = Vec::with_capacity(candidates.len());
-    for (cx, cy, strength) in candidates {
-        let orientation = dominant_orientation(w, h, &mag, &angle, cx, cy);
-        let descriptor =
-            compute_oriented_descriptor(w, h, &mag, &angle, cx as f32, cy as f32, orientation);
+    for (fx, fy, cx, cy, strength) in candidates {
+        let orientation = dominant_orientation(w, h, &gx, &gy, cx, cy);
+        let descriptor = compute_oriented_descriptor(w, h, &mag, &angle, fx, fy, orientation);
         keypoints.push(Keypoint {
-            x: cx as f32,
-            y: cy as f32,
+            x: fx,
+            y: fy,
             orientation,
             strength,
             descriptor,
@@ -180,57 +195,36 @@ fn wrap_angle(mut a: f32) -> f32 {
     a
 }
 
-fn dominant_orientation(
-    w: usize,
-    h: usize,
-    mag: &[f32],
-    angle: &[f32],
-    cx: usize,
-    cy: usize,
-) -> f32 {
-    const BINS: usize = 16;
-    let mut hist = [0.0f32; BINS];
-    let r = 5isize;
-    for dy in -r..=r {
-        for dx in -r..=r {
+fn dominant_orientation(w: usize, h: usize, gx: &[f32], gy: &[f32], cx: usize, cy: usize) -> f32 {
+    // Structure-tensor orientation is an axis, not a signed direction:
+    // theta and theta + PI represent the same ridge orientation.
+    let mut sxx = 0.0f32;
+    let mut syy = 0.0f32;
+    let mut sxy = 0.0f32;
+
+    for dy in -5isize..=5 {
+        for dx in -5isize..=5 {
             let dist2 = (dx * dx + dy * dy) as f32;
             if dist2 > 25.0 {
                 continue;
             }
             let x = (cx as isize + dx).clamp(0, w as isize - 1) as usize;
             let y = (cy as isize + dy).clamp(0, h as isize - 1) as usize;
-            let weight = (-dist2 / 12.5).exp() * mag[y * w + x];
-            let mut a = angle[y * w + x];
-            if a < 0.0 {
-                a += 2.0 * PI;
-            }
-            let bin = (((a / (2.0 * PI)) * BINS as f32) as usize) % BINS;
-            hist[bin] += weight;
+            let idx = y * w + x;
+            let weight = (-dist2 / 12.5).exp();
+            let xg = gx[idx];
+            let yg = gy[idx];
+            sxx += weight * xg * xg;
+            syy += weight * yg * yg;
+            sxy += weight * xg * yg;
         }
     }
 
-    let mut best_bin = 0usize;
-    let mut best_val = -1.0f32;
-    let mut smoothed_hist = [0.0f32; BINS];
-    for (idx, &v) in hist.iter().enumerate() {
-        let smoothed =
-            0.25 * hist[(idx + BINS - 1) % BINS] + 0.5 * v + 0.25 * hist[(idx + 1) % BINS];
-        smoothed_hist[idx] = smoothed;
-        if smoothed > best_val {
-            best_val = smoothed;
-            best_bin = idx;
-        }
+    let mut angle = 0.5 * (2.0 * sxy).atan2(sxx - syy);
+    if angle < 0.0 {
+        angle += PI;
     }
-    let left = smoothed_hist[(best_bin + BINS - 1) % BINS];
-    let right = smoothed_hist[(best_bin + 1) % BINS];
-    let denom = left - 2.0 * best_val + right;
-    let offset = if denom.abs() > 1e-6 {
-        (0.5 * (left - right) / denom).clamp(-0.5, 0.5)
-    } else {
-        0.0
-    };
-    let raw = ((best_bin as f32 + 0.5 + offset) / BINS as f32) * 2.0 * PI;
-    wrap_angle(raw)
+    angle
 }
 
 /// Computes a `3x3` spatial × `8` orientation bin (`72`-dim) descriptor rotated by `-orientation`.
@@ -269,23 +263,28 @@ fn compute_oriented_descriptor(
             let b0 = (fbin.floor() as usize) % 8;
             let b1 = (b0 + 1) % 8;
             let frac = fbin - fbin.floor();
-            let qx = if sx < -2 {
-                0
-            } else if sx <= 2 {
-                1
-            } else {
-                2
-            };
-            let qy = if sy < -2 {
-                0
-            } else if sy <= 2 {
-                1
-            } else {
-                2
-            };
-            let cell = qy * 3 + qx;
-            desc[cell * 8 + b0] += m * (1.0 - frac);
-            desc[cell * 8 + b1] += m * frac;
+            let fx = (lx + 5.0) / 5.0;
+            let fy = (ly + 5.0) / 5.0;
+            let qx0 = fx.floor() as isize;
+            let qy0 = fy.floor() as isize;
+            let wx1 = fx - (qx0 as f32);
+            let wy1 = fy - (qy0 as f32);
+            for (dqx, wx) in [(0isize, 1.0 - wx1), (1isize, wx1)] {
+                let qx = qx0 + dqx;
+                if !(0..=2).contains(&qx) || wx <= 0.0 {
+                    continue;
+                }
+                for (dqy, wy) in [(0isize, 1.0 - wy1), (1isize, wy1)] {
+                    let qy = qy0 + dqy;
+                    if !(0..=2).contains(&qy) || wy <= 0.0 {
+                        continue;
+                    }
+                    let wt = m * wx * wy;
+                    let cell = (qy as usize) * 3 + (qx as usize);
+                    desc[cell * 8 + b0] += wt * (1.0 - frac);
+                    desc[cell * 8 + b1] += wt * frac;
+                }
+            }
         }
     }
 
@@ -311,6 +310,61 @@ pub(crate) fn descriptor_cosine(a: &[f32; DESCRIPTOR_LEN], b: &[f32; DESCRIPTOR_
     a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum()
 }
 
-pub(crate) fn angle_diff(a: f32, b: f32) -> f32 {
+/// Rotates a `3x3` × `8`-bin oriented descriptor by `π` radians (`180°`) without
+/// requiring image re-extraction.
+pub(crate) fn flip_descriptor_180(desc: &[f32; DESCRIPTOR_LEN]) -> [f32; DESCRIPTOR_LEN] {
+    let mut out = [0.0f32; DESCRIPTOR_LEN];
+    for cell in 0..9 {
+        let flipped_cell = 8 - cell;
+        for bin in 0..8 {
+            let flipped_bin = (bin + 4) % 8;
+            out[flipped_cell * 8 + flipped_bin] = desc[cell * 8 + bin];
+        }
+    }
+    out
+}
+
+pub(crate) fn oriented_angle_diff_2pi(a: f32, b: f32) -> f32 {
     wrap_angle(a - b).abs()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flip_descriptor_180_matches_pi_rotated_extraction_exact_symmetry() {
+        let w = 48usize;
+        let h = 48usize;
+        let mut norm = vec![0.0f32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let fx = x as f32 - 24.0;
+                let fy = y as f32 - 24.0;
+                norm[y * w + x] =
+                    (128.0 + 70.0 * (0.45 * fx + 0.15 * fy).sin() + 35.0 * (0.3 * fy).cos())
+                        .clamp(0.0, 255.0);
+            }
+        }
+        let mut mag = vec![0.0f32; w * h];
+        let mut angle = vec![0.0f32; w * h];
+        for y in 1..h - 1 {
+            for x in 1..w - 1 {
+                let gx = 0.5 * (norm[y * w + x + 1] - norm[y * w + x - 1]);
+                let gy = 0.5 * (norm[(y + 1) * w + x] - norm[(y - 1) * w + x]);
+                mag[y * w + x] = gx.hypot(gy);
+                angle[y * w + x] = gy.atan2(gx);
+            }
+        }
+
+        let ori = 0.72f32;
+        let d0 = compute_oriented_descriptor(w, h, &mag, &angle, 24.0, 24.0, ori);
+        let d_pi = compute_oriented_descriptor(w, h, &mag, &angle, 24.0, 24.0, ori + PI);
+        let d0_flipped = flip_descriptor_180(&d0);
+        let cos = descriptor_cosine(&d0_flipped, &d_pi);
+        assert!(
+            cos > 0.995,
+            "180-deg descriptor flip should match ori+PI extraction closely (got cos={cos})"
+        );
+    }
 }

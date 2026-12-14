@@ -2,7 +2,9 @@
 
 use std::f32::consts::PI;
 
-use crate::features::{angle_diff, descriptor_cosine, FingerprintSample};
+use crate::features::{
+    descriptor_cosine, flip_descriptor_180, oriented_angle_diff_2pi, FingerprintSample,
+};
 
 /// Backward-compatible coarse match outcome enum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,35 +122,103 @@ fn match_single_pair(
         };
     }
 
-    // Collect mutual-nearest-neighbor candidate pairs above `min_descriptor_cosine`
-    // to reject repetitive background texture matches.
-    let mut best_for_enrolled = vec![(0usize, -1.0f32); enrolled.keypoints.len()];
+    const MIN_ANCHOR_HITS_FOR_EXPANSION: usize = 6;
+    const EXPANSION_MUTUAL_TOP_K: usize = 4;
+
+    let np = probe.keypoints.len();
+    let ns = enrolled.keypoints.len();
+    let probe_flipped: Vec<[f32; 72]> = probe
+        .keypoints
+        .iter()
+        .map(|pk| flip_descriptor_180(&pk.descriptor))
+        .collect();
+
+    // Precompute unflipped and 180-deg-flipped descriptor cosines for every pair,
+    // plus row/column mutual maxima for strict MNN anchor selection.
+    let mut sims = vec![(0.0f32, 0.0f32); np * ns];
+    let mut best_for_probe = vec![(0usize, -1.0f32); np];
+    let mut best_for_enrolled = vec![(0usize, -1.0f32); ns];
+
     for (pi, pk) in probe.keypoints.iter().enumerate() {
+        let p_flip = &probe_flipped[pi];
         for (si, sk) in enrolled.keypoints.iter().enumerate() {
-            let c = descriptor_cosine(&pk.descriptor, &sk.descriptor);
-            if c > best_for_enrolled[si].1 {
-                best_for_enrolled[si] = (pi, c);
+            let c0 = descriptor_cosine(&pk.descriptor, &sk.descriptor);
+            let c180 = descriptor_cosine(p_flip, &sk.descriptor);
+            let best = c0.max(c180);
+            sims[pi * ns + si] = (c0, c180);
+            if best > best_for_probe[pi].1 {
+                best_for_probe[pi] = (si, best);
+            }
+            if best > best_for_enrolled[si].1 {
+                best_for_enrolled[si] = (pi, best);
             }
         }
     }
 
-    let mut putative: Vec<(usize, usize, f32)> = Vec::new();
-    for (pi, pk) in probe.keypoints.iter().enumerate() {
-        let mut best_si = 0usize;
-        let mut best_cos = -1.0f32;
-        for (si, sk) in enrolled.keypoints.iter().enumerate() {
-            let c = descriptor_cosine(&pk.descriptor, &sk.descriptor);
-            if c > best_cos {
-                best_cos = c;
-                best_si = si;
-            }
-        }
-        if best_cos >= cfg.min_descriptor_cosine && best_for_enrolled[best_si].0 == pi {
-            putative.push((pi, best_si, best_cos));
+    // Strict mutual-nearest-neighbor anchors suppress false combinatorial flooding on
+    // repetitive 80x80 ridge textures while retaining 180-deg orientation parity.
+    let mut seeds: Vec<(usize, usize, f32, bool, bool)> = Vec::new();
+    for (pi, &(si, best)) in best_for_probe.iter().enumerate() {
+        if best >= cfg.min_descriptor_cosine && best_for_enrolled[si].0 == pi {
+            let (c0, c180) = sims[pi * ns + si];
+            seeds.push((
+                pi,
+                si,
+                best,
+                c0 >= cfg.min_descriptor_cosine,
+                c180 >= cfg.min_descriptor_cosine,
+            ));
         }
     }
 
-    let putative_len = putative.len();
+    // Bounded Mutual Top-4 candidate pool used only for post-Kabsch consensus expansion
+    // once `>= 6` strict MNN anchors already agree on the rigid alignment.
+    let mut row_top = vec![false; np * ns];
+    let mut col_top = vec![false; np * ns];
+    for pi in 0..np {
+        let mut row: Vec<(usize, f32)> = (0..ns)
+            .filter_map(|si| {
+                let (c0, c180) = sims[pi * ns + si];
+                let best = c0.max(c180);
+                (best >= cfg.min_descriptor_cosine).then_some((si, best))
+            })
+            .collect();
+        row.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for (si, _) in row.into_iter().take(EXPANSION_MUTUAL_TOP_K) {
+            row_top[pi * ns + si] = true;
+        }
+    }
+    for si in 0..ns {
+        let mut col: Vec<(usize, f32)> = (0..np)
+            .filter_map(|pi| {
+                let (c0, c180) = sims[pi * ns + si];
+                let best = c0.max(c180);
+                (best >= cfg.min_descriptor_cosine).then_some((pi, best))
+            })
+            .collect();
+        col.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for (pi, _) in col.into_iter().take(EXPANSION_MUTUAL_TOP_K) {
+            col_top[pi * ns + si] = true;
+        }
+    }
+    let mut pool: Vec<(usize, usize, f32, bool, bool)> = Vec::new();
+    for pi in 0..np {
+        for si in 0..ns {
+            if row_top[pi * ns + si] && col_top[pi * ns + si] {
+                let (c0, c180) = sims[pi * ns + si];
+                pool.push((
+                    pi,
+                    si,
+                    c0.max(c180),
+                    c0 >= cfg.min_descriptor_cosine,
+                    c180 >= cfg.min_descriptor_cosine,
+                ));
+            }
+        }
+    }
+    pool.sort_by(|a, b| b.2.total_cmp(&a.2));
+
+    let putative_len = seeds.len();
     if putative_len < 2 {
         return DetailedMatchResult {
             outcome: MatchOutcome::NoMatch { score: 0 },
@@ -160,18 +230,52 @@ fn match_single_pair(
         };
     }
 
+    let score_pose = |th: f32, tx: f32, ty: f32, cands: &[(usize, usize, f32, bool, bool)]| {
+        let mut hit: Vec<(usize, usize, f32)> = Vec::new();
+        if th.abs() > cfg.max_rotation_rad {
+            return hit;
+        }
+        let cos_t = th.cos();
+        let sin_t = th.sin();
+        let mut used_probe = vec![false; np];
+        let mut used_enrolled = vec![false; ns];
+        for &(pi, si, cos_sim, allow_0, allow_180) in cands {
+            if used_probe[pi] || used_enrolled[si] {
+                continue;
+            }
+            let pk = &probe.keypoints[pi];
+            let sk = &enrolled.keypoints[si];
+            let rx = cos_t * sk.x - sin_t * sk.y + tx;
+            let ry = sin_t * sk.x + cos_t * sk.y + ty;
+            let err = ((rx - pk.x).powi(2) + (ry - pk.y).powi(2)).sqrt();
+            let ori_ok = (allow_0
+                && oriented_angle_diff_2pi(sk.orientation + th, pk.orientation)
+                    <= cfg.max_angle_error_rad)
+                || (allow_180
+                    && oriented_angle_diff_2pi(sk.orientation + th + PI, pk.orientation)
+                        <= cfg.max_angle_error_rad);
+            if err <= cfg.max_spatial_error_px && ori_ok {
+                used_probe[pi] = true;
+                used_enrolled[si] = true;
+                hit.push((pi, si, cos_sim));
+            }
+        }
+        hit
+    };
+
     let mut best_inliers = 0usize;
     let mut best_cos_sum = 0.0f32;
     let mut best_theta = 0.0f32;
 
-    // Deterministic all-pairs 2-point RANSAC over top putative pairs (`<= 64` keypoints -> fast).
-    for i in 0..putative.len() {
-        let (p1i, s1i, _) = putative[i];
+    // 2-point RANSAC over strict MNN anchor pairs, followed by 2D Kabsch rigid refit
+    // and strict one-to-one consensus expansion when `>= 6` anchors already agree.
+    for i in 0..seeds.len() {
+        let (p1i, s1i, _, _, _) = seeds[i];
         let p1 = &probe.keypoints[p1i];
         let s1 = &enrolled.keypoints[s1i];
 
-        for j in (i + 1)..putative.len() {
-            let (p2i, s2i, _) = putative[j];
+        for j in (i + 1)..seeds.len() {
+            let (p2i, s2i, _, _, _) = seeds[j];
             if p1i == p2i || s1i == s2i {
                 continue;
             }
@@ -207,38 +311,26 @@ fn match_single_pair(
             let tx = p1.x - (cos_t * s1.x - sin_t * s1.y);
             let ty = p1.y - (sin_t * s1.x + cos_t * s1.y);
 
-            // Count distinct one-to-one spatial + orientation inliers.
-            let mut inlier_pts: Vec<(f32, f32)> = Vec::new();
-            let mut used_probe = vec![false; probe.keypoints.len()];
-            let mut used_enrolled = vec![false; enrolled.keypoints.len()];
-            let mut cos_acc = 0.0f32;
-
-            for &(pi, si, cos_sim) in &putative {
-                if used_probe[pi] || used_enrolled[si] {
-                    continue;
-                }
-                let pk = &probe.keypoints[pi];
-                let sk = &enrolled.keypoints[si];
-
-                let rx = cos_t * sk.x - sin_t * sk.y + tx;
-                let ry = sin_t * sk.x + cos_t * sk.y + ty;
-                let err = ((rx - pk.x).powi(2) + (ry - pk.y).powi(2)).sqrt();
-                if err <= cfg.max_spatial_error_px
-                    && angle_diff(sk.orientation + theta, pk.orientation) <= cfg.max_angle_error_rad
-                {
-                    used_probe[pi] = true;
-                    used_enrolled[si] = true;
-                    inlier_pts.push((pk.x, pk.y));
-                    cos_acc += cos_sim;
+            let mut hits = score_pose(theta, tx, ty, &seeds);
+            if hits.len() >= MIN_ANCHOR_HITS_FOR_EXPANSION {
+                let (th2, tx2, ty2) = kabsch_rigid_2d(&hits, probe, enrolled);
+                let expanded = score_pose(th2, tx2, ty2, &pool);
+                if expanded.len() >= hits.len() && th2.abs() <= cfg.max_rotation_rad {
+                    hits = expanded;
+                    theta = th2;
                 }
             }
 
-            if inlier_pts.len() > best_inliers
-                && max_point_spread(&inlier_pts) >= cfg.min_inlier_spread_px
-            {
-                best_inliers = inlier_pts.len();
-                best_cos_sum = cos_acc;
-                best_theta = theta;
+            if hits.len() > best_inliers {
+                let pts: Vec<(f32, f32)> = hits
+                    .iter()
+                    .map(|&(pi, _, _)| (probe.keypoints[pi].x, probe.keypoints[pi].y))
+                    .collect();
+                if max_point_spread(&pts) >= cfg.min_inlier_spread_px {
+                    best_inliers = hits.len();
+                    best_cos_sum = hits.iter().map(|&(_, _, c)| c).sum();
+                    best_theta = theta;
+                }
             }
         }
     }
@@ -263,6 +355,52 @@ fn match_single_pair(
         best_sample_index: 0,
         estimated_rotation_deg: best_theta.to_degrees(),
     }
+}
+
+fn kabsch_rigid_2d(
+    pairs: &[(usize, usize, f32)],
+    probe: &FingerprintSample,
+    enrolled: &FingerprintSample,
+) -> (f32, f32, f32) {
+    let n = pairs.len().max(1) as f32;
+    let pmx = pairs
+        .iter()
+        .map(|&(pi, _, _)| probe.keypoints[pi].x)
+        .sum::<f32>()
+        / n;
+    let pmy = pairs
+        .iter()
+        .map(|&(pi, _, _)| probe.keypoints[pi].y)
+        .sum::<f32>()
+        / n;
+    let smx = pairs
+        .iter()
+        .map(|&(_, si, _)| enrolled.keypoints[si].x)
+        .sum::<f32>()
+        / n;
+    let smy = pairs
+        .iter()
+        .map(|&(_, si, _)| enrolled.keypoints[si].y)
+        .sum::<f32>()
+        / n;
+
+    let mut cs = 0.0f32;
+    let mut sn = 0.0f32;
+    for &(pi, si, _) in pairs {
+        let px = probe.keypoints[pi].x - pmx;
+        let py = probe.keypoints[pi].y - pmy;
+        let sx = enrolled.keypoints[si].x - smx;
+        let sy = enrolled.keypoints[si].y - smy;
+        cs += sx * px + sy * py;
+        sn += sx * py - sy * px;
+    }
+
+    let theta = sn.atan2(cs);
+    let cos_t = theta.cos();
+    let sin_t = theta.sin();
+    let tx = pmx - (cos_t * smx - sin_t * smy);
+    let ty = pmy - (sin_t * smx + cos_t * smy);
+    (theta, tx, ty)
 }
 
 fn max_point_spread(pts: &[(f32, f32)]) -> f32 {
@@ -434,11 +572,43 @@ mod tests {
     }
 
     #[test]
+    fn handles_180_degree_orientation_parity_flips_on_synthetic_samples() {
+        let mut s_base = extract_sample(
+            &synthetic_finger_whorl(23, 0.0, 0.0, 0.0, 0.78, 0.0),
+            QualityConfig::default(),
+        )
+        .unwrap();
+        let probe = extract_sample(
+            &synthetic_finger_whorl(23, 3.0, -2.0, 6.0, 0.78, 0.0),
+            QualityConfig::default(),
+        )
+        .unwrap();
+
+        // Simulate enrolled sample where half the keypoints picked `ori + PI` (180-deg flip)
+        // with descriptors extracted at that inverted axis.
+        for (idx, kp) in s_base.keypoints.iter_mut().enumerate() {
+            if idx % 2 == 0 {
+                kp.orientation = (kp.orientation + PI) % (2.0 * PI);
+                kp.descriptor = flip_descriptor_180(&kp.descriptor);
+            }
+        }
+        let mut tpl = EnrollmentTemplate::new("flaxenox", "right-index");
+        tpl.push_sample(s_base);
+        let res = verify_probe(&probe, &tpl, MatcherConfig::default());
+        assert!(
+            matches!(res.outcome, MatchOutcome::Match { .. }),
+            "expected 180-deg parity match, got {res:?}"
+        );
+    }
+
+    #[test]
     fn real_captured_pgms_regression_when_present_in_tmp() {
         use std::path::Path;
         let finger_p = Path::new("/tmp/elan7001-finger.pgm");
         let f1_2_p = Path::new("/tmp/f1_2.pgm");
         let f2_2_p = Path::new("/tmp/f2_2.pgm");
+        let calcheck_p = Path::new("/tmp/elan7001-calcheck.pgm");
+        let et1_p = Path::new("/tmp/elan-test-1.pgm");
         let empty_p = Path::new("/tmp/elan7001-empty.pgm");
         let f1_4_p = Path::new("/tmp/f1_4.pgm");
         if !(finger_p.exists() && f1_2_p.exists() && f2_2_p.exists()) {
@@ -469,6 +639,37 @@ mod tests {
             matches!(imp.outcome, MatchOutcome::NoMatch { .. }),
             "impostor f2_2 matched unexpectedly: {imp:?}"
         );
+
+        if calcheck_p.exists() && et1_p.exists() {
+            let s_cal = extract_sample(
+                &elan7001_capture::read_pgm_p5(calcheck_p).unwrap(),
+                QualityConfig::default(),
+            )
+            .unwrap();
+            let s_et1 = extract_sample(
+                &elan7001_capture::read_pgm_p5(et1_p).unwrap(),
+                QualityConfig::default(),
+            )
+            .unwrap();
+            let mut tpl_cal = EnrollmentTemplate::new("regression", "right-index");
+            tpl_cal.push_sample(s_cal);
+
+            let res_et1 = verify_probe(&s_et1, &tpl_cal, MatcherConfig::default());
+            assert!(
+                matches!(res_et1.outcome, MatchOutcome::Match { .. }),
+                "genuine shifted capture elan-test-1 failed against calcheck: {res_et1:?}"
+            );
+            let res_f12 = verify_probe(&s_f1_2, &tpl_cal, MatcherConfig::default());
+            assert!(
+                matches!(res_f12.outcome, MatchOutcome::Match { .. }),
+                "genuine shifted capture f1_2 failed against calcheck: {res_f12:?}"
+            );
+            let imp_cal = verify_probe(&s_f2_2, &tpl_cal, MatcherConfig::default());
+            assert!(
+                matches!(imp_cal.outcome, MatchOutcome::NoMatch { .. }),
+                "impostor f2_2 matched calcheck unexpectedly: {imp_cal:?}"
+            );
+        }
 
         if empty_p.exists() {
             let fr_empty = elan7001_capture::read_pgm_p5(empty_p).unwrap();

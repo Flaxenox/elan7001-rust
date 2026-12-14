@@ -32,7 +32,15 @@ const PAM_AUTHINFO_UNAVAIL: c_int = 9;
 const PAM_IGNORE: c_int = 25;
 
 const PAM_CONV: c_int = 5;
+const PAM_ERROR_MSG: c_int = 3;
 const PAM_TEXT_INFO: c_int = 4;
+
+/// Conversation message style emitted to the host PAM application (`sudo`, `gdm`, etc.).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PamNoticeKind {
+    Info,
+    Error,
+}
 
 type PamHandleT = c_void;
 
@@ -218,7 +226,7 @@ pub fn authenticate_user_with_source<F, S>(
     user: &str,
     cfg: &PamModuleConfig,
     open_source: F,
-    mut prompt_fn: impl FnMut(&str),
+    mut prompt_fn: impl FnMut(PamNoticeKind, &str),
     sleep_fn: fn(Duration),
 ) -> PamStatus
 where
@@ -240,9 +248,10 @@ where
         Err(_) => return PamStatus::AuthInfoUnavail,
     };
 
-    prompt_fn(&format!(
-        "Place finger on ELAN7001 sensor for {user} (or press Ctrl+C / wait for password)..."
-    ));
+    prompt_fn(
+        PamNoticeKind::Info,
+        &format!("Place finger on ELAN7001 sensor for {user} (or wait for password)..."),
+    );
 
     let mcfg = MatcherConfig {
         min_inliers: cfg.min_inliers,
@@ -252,12 +261,31 @@ where
     let mut attempts = 0usize;
 
     while Instant::now() < deadline && attempts < cfg.max_tries {
-        let Ok((_raw, processed, presence, _stats)) = source.next_frame() else {
+        let Ok((_raw, _processed, presence, _stats)) = source.next_frame() else {
+            prompt_fn(
+                PamNoticeKind::Error,
+                "Fingerprint sensor error; use your password.",
+            );
             return PamStatus::AuthInfoUnavail;
         };
         if presence == FingerPresence::Fingerprint {
+            // Brief settle pause avoids grading the blurry initial skin-contact frame.
+            sleep_fn(Duration::from_millis(120));
+            let Ok((_sraw, settled_processed, settled_presence, _sstats)) = source.next_frame()
+            else {
+                prompt_fn(
+                    PamNoticeKind::Error,
+                    "Fingerprint sensor error; use your password.",
+                );
+                return PamStatus::AuthInfoUnavail;
+            };
+            if settled_presence != FingerPresence::Fingerprint {
+                sleep_fn(Duration::from_millis(80));
+                continue;
+            }
+
             attempts += 1;
-            if let Ok(probe) = extract_sample(&processed, QualityConfig::default()) {
+            if let Ok(probe) = extract_sample(&settled_processed, QualityConfig::default()) {
                 for tpl in &templates {
                     if matches!(
                         verify_probe(&probe, tpl, mcfg).outcome,
@@ -267,9 +295,12 @@ where
                     }
                 }
             }
-            if attempts < cfg.max_tries {
-                prompt_fn("Fingerprint did not match; lift and try again...");
-                sleep_fn(Duration::from_millis(250));
+            prompt_fn(
+                PamNoticeKind::Error,
+                "Fingerprint didn't match. Try again or use your password.",
+            );
+            if attempts < cfg.max_tries && Instant::now() < deadline {
+                sleep_fn(Duration::from_millis(350));
             }
         } else {
             sleep_fn(Duration::from_millis(80));
@@ -279,11 +310,15 @@ where
     if attempts > 0 {
         PamStatus::AuthErr
     } else {
+        prompt_fn(
+            PamNoticeKind::Info,
+            "No fingerprint detected; use your password.",
+        );
         PamStatus::AuthInfoUnavail
     }
 }
 
-fn send_pam_info(pamh: *mut PamHandleT, text: &str) {
+fn send_pam_notice(pamh: *mut PamHandleT, kind: PamNoticeKind, text: &str) {
     let Ok(c_msg) = CString::new(text) else {
         return;
     };
@@ -298,8 +333,12 @@ fn send_pam_info(pamh: *mut PamHandleT, text: &str) {
         return;
     };
 
+    let msg_style = match kind {
+        PamNoticeKind::Info => PAM_TEXT_INFO,
+        PamNoticeKind::Error => PAM_ERROR_MSG,
+    };
     let msg = PamMessage {
-        msg_style: PAM_TEXT_INFO,
+        msg_style,
         msg: c_msg.as_ptr(),
     };
     let mut msg_ptr: *const PamMessage = &msg;
@@ -365,7 +404,7 @@ pub unsafe extern "C" fn pam_sm_authenticate(
             user,
             &cfg,
             || LiveHardwareFrameSource::open(smooth),
-            |msg| send_pam_info(pamh, msg),
+            |kind, msg| send_pam_notice(pamh, kind, msg),
             std::thread::sleep,
         );
         status as c_int
@@ -427,7 +466,7 @@ mod tests {
         }
     }
 
-    fn synth_whorl(seed: u32, dx: f32, dy: f32, rot_deg: f32) -> ProcessedFrame {
+    fn synth_whorl(seed: u32, dx: f32, dy: f32, rot_deg: f32, ridge_freq: f32) -> ProcessedFrame {
         let rot = rot_deg.to_radians();
         let cos_r = rot.cos();
         let sin_r = rot.sin();
@@ -449,9 +488,14 @@ mod tests {
                 let warp = 3.0 * (a1 * 2.0 + (seed as f32) * 1.1).sin()
                     + 2.4 * (a2 * 3.0 + (seed as f32) * 1.7).cos()
                     + 1.5 * ((rx * 0.19) + (seed as f32) * 0.9).sin();
-                let signal = (0.78 * (r1 + 0.35 * r2) + warp).cos()
+                let signal = (ridge_freq * (r1 + 0.35 * r2) + warp).cos()
                     + 0.32 * (0.45 * rx + 0.25 * ry + (seed as f32) * 1.3).sin();
-                pixels[y * 80 + x] = (128.0 + 95.0 * signal).clamp(0.0, 255.0) as u8;
+                let hash = ((x as u32).wrapping_mul(73856093)
+                    ^ (y as u32).wrapping_mul(19349663)
+                    ^ seed.wrapping_mul(83492791))
+                    & 0xFF;
+                let noise = ((hash as f32) / 255.0 - 0.5) * 14.0;
+                pixels[y * 80 + x] = (128.0 + 92.0 * signal + noise).clamp(0.0, 255.0) as u8;
             }
         }
         ProcessedFrame {
@@ -488,7 +532,7 @@ mod tests {
                     opened = true;
                     Err("should not open".into())
                 },
-                |_| {},
+                |_, _| {},
                 no_sleep,
             ),
             PamStatus::Ignore
@@ -500,7 +544,7 @@ mod tests {
                 "alice",
                 &cfg,
                 || Err("should not open".into()),
-                |_| {},
+                |_, _| {},
                 no_sleep,
             ),
             PamStatus::Ignore
@@ -509,10 +553,18 @@ mod tests {
         // Enroll genuine template for alice.
         let mut tpl = EnrollmentTemplate::new("alice", "right-index");
         tpl.push_sample(
-            extract_sample(&synth_whorl(21, 0.0, 0.0, 0.0), QualityConfig::default()).unwrap(),
+            extract_sample(
+                &synth_whorl(21, 0.0, 0.0, 0.0, 0.78),
+                QualityConfig::default(),
+            )
+            .unwrap(),
         );
         tpl.push_sample(
-            extract_sample(&synth_whorl(21, -2.0, 2.0, -5.0), QualityConfig::default()).unwrap(),
+            extract_sample(
+                &synth_whorl(21, -2.0, 2.0, -5.0, 0.78),
+                QualityConfig::default(),
+            )
+            .unwrap(),
         );
         store.save(&tpl).unwrap();
 
@@ -522,51 +574,116 @@ mod tests {
                 "alice",
                 &cfg,
                 || Err("spidev missing".into()),
-                |_| {},
+                |_, _| {},
                 no_sleep,
             ),
             PamStatus::AuthInfoUnavail
         );
 
-        // 3. Empty then genuine match -> PAM_SUCCESS.
-        let mut prompts = Vec::new();
+        // 3. Empty then transient graze then settled genuine match -> PAM_SUCCESS.
+        let mut notices = Vec::new();
         let st_ok = authenticate_user_with_source(
             "alice",
             &cfg,
             || {
                 Ok(MockFrameSource {
                     frames: vec![
-                        synth_whorl(99, 0.0, 0.0, 0.0),
-                        synth_whorl(21, 3.0, -2.0, 10.0),
+                        synth_whorl(99, 0.0, 0.0, 0.0, 0.92),
+                        synth_whorl(21, 0.0, 0.0, 0.0, 0.78),
+                        synth_whorl(99, 0.0, 0.0, 0.0, 0.92),
+                        synth_whorl(21, 3.0, -2.0, 10.0, 0.78),
                     ],
-                    presences: vec![FingerPresence::Empty, FingerPresence::Fingerprint],
+                    presences: vec![
+                        FingerPresence::Empty,
+                        FingerPresence::Fingerprint,
+                        FingerPresence::Empty,
+                        FingerPresence::Fingerprint,
+                    ],
                     idx: 0,
                 })
             },
-            |m| prompts.push(m.to_string()),
+            |k, m| notices.push((k, m.to_string())),
             no_sleep,
         );
         assert_eq!(st_ok, PamStatus::Success);
-        assert!(!prompts.is_empty());
+        assert!(!notices.is_empty());
 
-        // 4. Impostor presses across max_tries -> PAM_AUTH_ERR (falls back to password).
+        // 4. Impostor presses across max_tries -> PAM_AUTH_ERR + required prompt.
+        let mut bad_notices = Vec::new();
         let st_bad = authenticate_user_with_source(
             "alice",
             &cfg,
             || {
                 Ok(MockFrameSource {
                     frames: vec![
-                        synth_whorl(77, 0.0, 0.0, 0.0),
-                        synth_whorl(88, 1.0, 1.0, 2.0),
+                        synth_whorl(42, 0.0, 0.0, 0.0, 0.92),
+                        synth_whorl(42, 0.0, 0.0, 0.0, 0.92),
+                        synth_whorl(66, 1.0, 1.0, 2.0, 0.92),
+                        synth_whorl(66, 1.0, 1.0, 2.0, 0.92),
                     ],
-                    presences: vec![FingerPresence::Fingerprint, FingerPresence::Fingerprint],
+                    presences: vec![
+                        FingerPresence::Fingerprint,
+                        FingerPresence::Fingerprint,
+                        FingerPresence::Fingerprint,
+                        FingerPresence::Fingerprint,
+                    ],
                     idx: 0,
                 })
             },
-            |_| {},
+            |k, m| bad_notices.push((k, m.to_string())),
             no_sleep,
         );
         assert_eq!(st_bad, PamStatus::AuthErr);
+        assert!(
+            bad_notices.iter().any(|(k, m)| {
+                *k == PamNoticeKind::Error
+                    && m == "Fingerprint didn't match. Try again or use your password."
+            }),
+            "expected required mismatch message, got {bad_notices:?}"
+        );
+
+        // 5. Capture error -> PAM_AUTHINFO_UNAVAIL with password fallback message.
+        struct ErrorFrameSource;
+        impl FingerFrameSource for ErrorFrameSource {
+            fn next_frame(
+                &mut self,
+            ) -> Result<(RawSensorFrame, ProcessedFrame, FingerPresence, FrameStats), String>
+            {
+                Err("spi read timeout".into())
+            }
+        }
+        let mut err_notices = Vec::new();
+        let st_err = authenticate_user_with_source(
+            "alice",
+            &cfg,
+            || Ok(ErrorFrameSource),
+            |k, m| err_notices.push((k, m.to_string())),
+            no_sleep,
+        );
+        assert_eq!(st_err, PamStatus::AuthInfoUnavail);
+        assert!(err_notices.iter().any(|(k, _)| *k == PamNoticeKind::Error));
+
+        // 6. Timeout with no finger detected -> PAM_AUTHINFO_UNAVAIL.
+        let mut empty_notices = Vec::new();
+        let mut to_cfg = cfg.clone();
+        to_cfg.timeout_secs = 0;
+        let st_timeout = authenticate_user_with_source(
+            "alice",
+            &to_cfg,
+            || {
+                Ok(MockFrameSource {
+                    frames: vec![synth_whorl(99, 0.0, 0.0, 0.0, 0.92)],
+                    presences: vec![FingerPresence::Empty],
+                    idx: 0,
+                })
+            },
+            |k, m| empty_notices.push((k, m.to_string())),
+            no_sleep,
+        );
+        assert_eq!(st_timeout, PamStatus::AuthInfoUnavail);
+        assert!(empty_notices
+            .iter()
+            .any(|(k, m)| *k == PamNoticeKind::Info && m.contains("password")));
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -17,7 +17,7 @@ pub use matcher::{
 pub use preprocess::{
     assess_quality, local_ridge_normalize, QualityConfig, QualityError, QualityReport,
 };
-pub use store::{StoreError, TemplateStore};
+pub use store::{deserialize_template, serialize_template, StoreError, TemplateStore};
 
 /// Validates basic frame geometry invariants without assuming sensor model.
 pub fn validate_frame_geometry(frame: &RawSensorFrame) -> bool {

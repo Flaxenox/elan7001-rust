@@ -1,0 +1,18 @@
+[package]
+name = "elan7001-tod"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "libfprint-2 TOD shared driver plugin for ELAN7001 SPI fingerprint sensor"
+
+[lib]
+name = "fprint_2_tod_elan7001"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+elan7001-capture = { path = "../elan7001-capture" }
+elan7001-matcher = { path = "../elan7001-matcher" }
+elan7001-protocol = { path = "../elan7001-protocol" }
+elan7001-transport = { path = "../elan7001-transport" }

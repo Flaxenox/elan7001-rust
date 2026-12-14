@@ -11,4 +11,6 @@ pub use image::{
     write_bytes_with_policy, write_pgm_p5, write_pgm_p5_with_policy, BgCorrectedFrame,
     FingerPresence, FrameStats, ImageError, ProcessedFrame, RawSensorFrame, Rotation,
 };
-pub use session::{CalibrationReport, CaptureConfig, CaptureError, CaptureSession};
+pub use session::{
+    BackgroundPedestalStats, CalibrationReport, CaptureConfig, CaptureError, CaptureSession,
+};
