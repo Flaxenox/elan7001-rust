@@ -13,6 +13,12 @@ pub const TOD_PLUGIN_FILENAME: &str = "libfprint-2-tod-elan7001.so";
 pub const TOD_PLUGIN_DEST: &str =
     "/usr/lib/x86_64-linux-gnu/libfprint-2/tod-1/libfprint-2-tod-elan7001.so";
 pub const FPRINTD_CONF_PATH: &str = "/etc/fprintd.conf";
+pub const MODPROBE_CONF_DIR: &str = "/etc/modprobe.d";
+pub const MODPROBE_CONF_PATH: &str = "/etc/modprobe.d/elan7001.conf";
+pub const RECOMMENDED_SPI_BUFSIZ: usize = 32768;
+pub const MODPROBE_CONF_CONTENT: &str = "# Managed by elan7001-installer: ELAN7001 80x80 SPI readout requires >= 16640 bytes\noptions spidev bufsiz=32768\n";
+pub const SPIDEV_BUFSIZ_PARAM_PATH: &str = "/sys/module/spidev/parameters/bufsiz";
+pub const SPIDEV_REFCNT_PATH: &str = "/sys/module/spidev/refcnt";
 pub const BACKUP_BASE_DIR: &str = "/var/lib/elan7001-installer/backups";
 pub const WORKSPACE_SO_REL: &str = "target/release/libfprint_2_tod_elan7001.so";
 pub const EXPECTED_DRIVER_SYMBOL: &str = "fpi_tod_shared_driver_get_type";
@@ -61,6 +67,9 @@ pub struct DoctorReport {
     pub built_so_symbol_ok: bool,
     pub packages: Vec<PackageStatus>,
     pub spi: SpiPreflight,
+    pub modprobe_conf_exists: bool,
+    pub modprobe_conf_ok: bool,
+    pub other_spidev_modprobe_confs: Vec<PathBuf>,
     pub tod_dir_exists: bool,
     pub driver_installed: bool,
     pub conflicting_elan_plugins: Vec<PathBuf>,
@@ -94,18 +103,20 @@ pub struct BackupManifest {
     pub installed_dest: String,
     pub had_previous_dest: bool,
     pub had_fprintd_conf: bool,
+    pub had_previous_modprobe_conf: bool,
     pub conflict_filenames: Vec<String>,
 }
 
 impl BackupManifest {
     pub fn serialize(&self) -> String {
         format!(
-            "timestamp={}\naction={}\ninstalled_dest={}\nhad_previous_dest={}\nhad_fprintd_conf={}\nconflict_filenames={}\npam_modified=false\nhid_reset=false\n",
+            "timestamp={}\naction={}\ninstalled_dest={}\nhad_previous_dest={}\nhad_fprintd_conf={}\nhad_previous_modprobe_conf={}\nconflict_filenames={}\npam_modified=false\nhid_reset=false\n",
             self.timestamp,
             self.action,
             self.installed_dest,
             self.had_previous_dest,
             self.had_fprintd_conf,
+            self.had_previous_modprobe_conf,
             self.conflict_filenames.join(",")
         )
     }
@@ -137,6 +148,8 @@ impl BackupManifest {
             .to_string();
         let had_previous_dest = map.get("had_previous_dest").copied() == Some("true");
         let had_fprintd_conf = map.get("had_fprintd_conf").copied() == Some("true");
+        let had_previous_modprobe_conf =
+            map.get("had_previous_modprobe_conf").copied() == Some("true");
         let conflict_filenames = map
             .get("conflict_filenames")
             .copied()
@@ -152,9 +165,31 @@ impl BackupManifest {
             installed_dest,
             had_previous_dest,
             had_fprintd_conf,
+            had_previous_modprobe_conf,
             conflict_filenames,
         })
     }
+}
+
+pub fn modprobe_conf_has_valid_bufsiz(content: &str) -> bool {
+    let mut configured = None;
+    for raw_line in content.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.len() >= 3 && tokens[0] == "options" && tokens[1] == "spidev" {
+            for tok in &tokens[2..] {
+                if let Some(val) = tok.strip_prefix("bufsiz=") {
+                    if let Ok(n) = val.parse::<usize>() {
+                        configured = Some(n);
+                    }
+                }
+            }
+        }
+    }
+    configured.is_some_and(|n| n >= EFSA80SC_RAW_FRAME_BYTES)
 }
 
 /// Locates the workspace root containing `crates/elan7001-tod/Cargo.toml`.
@@ -457,24 +492,94 @@ pub fn run_doctor(sys: &dyn SystemOps, explicit_repo_root: Option<&Path>) -> Doc
     }
 
     let spi = sys.read_spi_preflight();
-    if spi.spidev_node_exists
-        && spi.acpi_matched
-        && spi.bound_driver.as_deref() == Some("spidev")
-        && spi
-            .spidev_bufsiz
-            .is_some_and(|b| b >= EFSA80SC_RAW_FRAME_BYTES)
-    {
+    if spi.spidev_node_exists && spi.acpi_matched && spi.bound_driver.as_deref() == Some("spidev") {
         checks.push(CheckItem {
-            name: "ELAN7001 SPI hardware".to_string(),
+            name: "ELAN7001 SPI device".to_string(),
             severity: CheckSeverity::Ok,
             detail: spi.detail.clone(),
         });
     } else {
         compatible = false;
         checks.push(CheckItem {
-            name: "ELAN7001 SPI hardware".to_string(),
+            name: "ELAN7001 SPI device".to_string(),
             severity: CheckSeverity::Error,
             detail: spi.detail.clone(),
+        });
+    }
+
+    if spi
+        .spidev_bufsiz
+        .is_some_and(|b| b >= EFSA80SC_RAW_FRAME_BYTES)
+    {
+        checks.push(CheckItem {
+            name: "SPI buffer size (live)".to_string(),
+            severity: CheckSeverity::Ok,
+            detail: format!(
+                "spidev.bufsiz={} (>= {EFSA80SC_RAW_FRAME_BYTES} required)",
+                spi.spidev_bufsiz.unwrap_or(0)
+            ),
+        });
+    } else {
+        checks.push(CheckItem {
+            name: "SPI buffer size (live)".to_string(),
+            severity: CheckSeverity::Warn,
+            detail: format!(
+                "spidev.bufsiz={:?} (< {EFSA80SC_RAW_FRAME_BYTES}); install/repair configures {MODPROBE_CONF_PATH} (bufsiz={RECOMMENDED_SPI_BUFSIZ}) and reloads spidev when idle",
+                spi.spidev_bufsiz
+            ),
+        });
+    }
+
+    let modprobe_path = Path::new(MODPROBE_CONF_PATH);
+    let modprobe_conf_exists = sys.path_exists(modprobe_path);
+    let modprobe_conf_ok = modprobe_conf_exists
+        && sys
+            .read_to_string(modprobe_path)
+            .is_ok_and(|c| modprobe_conf_has_valid_bufsiz(&c));
+    let mut other_spidev_modprobe_confs = Vec::new();
+    if let Ok(entries) = sys.list_dir(Path::new(MODPROBE_CONF_DIR)) {
+        for p in entries {
+            if p != modprobe_path
+                && p.extension().and_then(|s| s.to_str()) == Some("conf")
+                && sys.read_to_string(&p).is_ok_and(|c| {
+                    c.lines().any(|l| {
+                        let t = l.split('#').next().unwrap_or("");
+                        t.contains("spidev") && t.contains("bufsiz")
+                    })
+                })
+            {
+                other_spidev_modprobe_confs.push(p);
+            }
+        }
+    }
+    checks.push(CheckItem {
+        name: "Persistent spidev modprobe".to_string(),
+        severity: if modprobe_conf_ok {
+            CheckSeverity::Ok
+        } else {
+            CheckSeverity::Warn
+        },
+        detail: if modprobe_conf_ok {
+            format!("{MODPROBE_CONF_PATH} configures bufsiz >= {EFSA80SC_RAW_FRAME_BYTES}")
+        } else if modprobe_conf_exists {
+            format!("{MODPROBE_CONF_PATH} lacks valid spidev bufsiz >= {EFSA80SC_RAW_FRAME_BYTES}")
+        } else {
+            format!("{MODPROBE_CONF_PATH} not present (needed for reboot persistence)")
+        },
+    });
+    if !other_spidev_modprobe_confs.is_empty() {
+        checks.push(CheckItem {
+            name: "Other spidev modprobe configs".to_string(),
+            severity: CheckSeverity::Warn,
+            detail: format!(
+                "{} other config(s) reference spidev bufsiz: {}",
+                other_spidev_modprobe_confs.len(),
+                other_spidev_modprobe_confs
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
         });
     }
 
@@ -581,6 +686,9 @@ pub fn run_doctor(sys: &dyn SystemOps, explicit_repo_root: Option<&Path>) -> Doc
         built_so_symbol_ok,
         packages,
         spi,
+        modprobe_conf_exists,
+        modprobe_conf_ok,
+        other_spidev_modprobe_confs,
         tod_dir_exists,
         driver_installed,
         conflicting_elan_plugins,
@@ -654,6 +762,30 @@ pub fn build_install_plan(
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| WORKSPACE_SO_REL.to_string())
             ));
+            if !report.modprobe_conf_ok {
+                if report.modprobe_conf_exists {
+                    steps.push(format!(
+                        "Back up existing {MODPROBE_CONF_PATH} to {}",
+                        backup_dir.join("elan7001.conf.bak").display()
+                    ));
+                }
+                steps.push(format!(
+                    "Write {MODPROBE_CONF_PATH} (`options spidev bufsiz={RECOMMENDED_SPI_BUFSIZ}`, root:root 0644)"
+                ));
+                steps.push(
+                    "Run `update-initramfs -u` so spidev.bufsiz persists across reboots"
+                        .to_string(),
+                );
+            }
+            if !report
+                .spi
+                .spidev_bufsiz
+                .is_some_and(|b| b >= EFSA80SC_RAW_FRAME_BYTES)
+            {
+                steps.push(format!(
+                    "Stop `fprintd`, reload `spidev` safely (only if refcnt == 0) with bufsiz={RECOMMENDED_SPI_BUFSIZ}, and run `udevadm trigger --subsystem-match=spi --action=change`"
+                ));
+            }
             steps.push(
                 "Shadow built-in libfprint `elanspi` automatically via TOD ACPI ELAN7001 match"
                     .to_string(),
@@ -686,6 +818,9 @@ pub fn build_install_plan(
                 ));
             }
             steps.push(format!("Remove {TOD_PLUGIN_DEST} (if present)"));
+            steps.push(format!(
+                "Restore or remove {MODPROBE_CONF_PATH} per backup manifest and run `update-initramfs -u` if changed"
+            ));
             steps.push(
                 "Run `systemctl restart fprintd` to restore built-in `elanspi` driver".to_string(),
             );
@@ -711,11 +846,12 @@ pub fn build_install_plan(
                     backup_dir.join("manifest.txt").display()
                 ),
                 format!("Restore prior plugin or remove {TOD_PLUGIN_DEST}"),
+                format!("Restore or remove {MODPROBE_CONF_PATH} per backup manifest"),
                 format!(
                     "Restore any conflicting plugins backed up in {}",
                     backup_dir.join("conflicts").display()
                 ),
-                "Run `systemctl restart fprintd` and verify discovery".to_string(),
+                "Run `update-initramfs -u` (if modprobe config changed), restart `fprintd`, and verify discovery".to_string(),
             ];
             Ok(ActionPlan {
                 kind,
@@ -887,6 +1023,16 @@ pub fn execute_install_or_repair(
         must_priv(sys, "cp", &["-p", FPRINTD_CONF_PATH, &conf_dst])?;
     }
 
+    let had_previous_modprobe_conf = sys.path_exists(Path::new(MODPROBE_CONF_PATH));
+    if had_previous_modprobe_conf {
+        let mp_dst = backup_dir
+            .join("elan7001.conf.bak")
+            .to_string_lossy()
+            .into_owned();
+        must_priv(sys, "cp", &["-p", MODPROBE_CONF_PATH, &mp_dst])?;
+        log.push(format!("Backed up {MODPROBE_CONF_PATH} -> {mp_dst}"));
+    }
+
     let manifest = BackupManifest {
         timestamp: backup_dir
             .file_name()
@@ -901,6 +1047,7 @@ pub fn execute_install_or_repair(
         installed_dest: TOD_PLUGIN_DEST.to_string(),
         had_previous_dest,
         had_fprintd_conf,
+        had_previous_modprobe_conf,
         conflict_filenames: backed_up_conflicts,
     };
     sys.write_privileged_file(
@@ -912,6 +1059,29 @@ pub fn execute_install_or_repair(
         "Saved backup manifest: {}",
         backup_dir.join("manifest.txt").display()
     ));
+
+    if !report.modprobe_conf_ok {
+        must_priv(
+            sys,
+            "install",
+            &["-d", "-o", "0", "-g", "0", "-m", "755", MODPROBE_CONF_DIR],
+        )?;
+        sys.write_privileged_file(Path::new(MODPROBE_CONF_PATH), MODPROBE_CONF_CONTENT, "644")?;
+        log.push(format!(
+            "Wrote persistent SPI buffer config: {MODPROBE_CONF_PATH} (bufsiz={RECOMMENDED_SPI_BUFSIZ})"
+        ));
+        if sys
+            .run_command("which", &["update-initramfs"])
+            .is_ok_and(|o| o.success && !o.stdout.trim().is_empty())
+        {
+            must_priv(sys, "update-initramfs", &["-u"])?;
+            log.push("Updated initramfs (`update-initramfs -u`).".to_string());
+        } else {
+            log.push(
+                "Warning: `update-initramfs` not found; skipped initramfs refresh.".to_string(),
+            );
+        }
+    }
 
     must_priv(
         sys,
@@ -928,6 +1098,39 @@ pub fn execute_install_or_repair(
         "Installed {} -> {TOD_PLUGIN_DEST} (root:root, 0644)",
         so_path.display()
     ));
+
+    let live_bufsiz_ok = sys
+        .read_to_string(Path::new(SPIDEV_BUFSIZ_PARAM_PATH))
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .or(report.spi.spidev_bufsiz)
+        .is_some_and(|b| b >= EFSA80SC_RAW_FRAME_BYTES);
+    if !live_bufsiz_ok {
+        let _ = sys.run_privileged("systemctl", &["stop", "fprintd"], true);
+        let refcnt = sys
+            .read_to_string(Path::new(SPIDEV_REFCNT_PATH))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        if refcnt > 0 {
+            log.push(format!(
+                "Warning: `spidev` module is still in use (refcnt={refcnt}); skipped runtime unload. Reboot to apply bufsiz={RECOMMENDED_SPI_BUFSIZ}."
+            ));
+        } else {
+            let bufsiz_arg = format!("bufsiz={RECOMMENDED_SPI_BUFSIZ}");
+            must_priv(sys, "modprobe", &["-r", "spidev"])?;
+            must_priv(sys, "modprobe", &["spidev", &bufsiz_arg])?;
+            let _ = sys.run_privileged(
+                "udevadm",
+                &["trigger", "--subsystem-match=spi", "--action=change"],
+                true,
+            );
+            let _ = sys.run_privileged("udevadm", &["settle"], true);
+            log.push(format!(
+                "Reloaded `spidev` safely with {bufsiz_arg} and re-triggered SPI udev binding."
+            ));
+        }
+    }
 
     must_priv(sys, "systemctl", &["restart", "fprintd"])?;
     log.push("Restarted systemd service `fprintd`.".to_string());
@@ -999,6 +1202,7 @@ pub fn execute_uninstall_or_rollback(
         log.push(format!("Removed {TOD_PLUGIN_DEST}"));
     }
 
+    let mut modprobe_changed = false;
     if let Some((bdir, m)) = manifest {
         for fname in &m.conflict_filenames {
             let src = bdir.join("conflicts").join(fname);
@@ -1014,6 +1218,45 @@ pub fn execute_uninstall_or_rollback(
                 log.push(format!("Restored backed-up plugin -> {dst_s}"));
             }
         }
+        let bak_mp = bdir.join("elan7001.conf.bak");
+        if m.had_previous_modprobe_conf && sys.path_exists(&bak_mp) {
+            let src_s = bak_mp.to_string_lossy().into_owned();
+            must_priv(
+                sys,
+                "install",
+                &[
+                    "-o",
+                    "0",
+                    "-g",
+                    "0",
+                    "-m",
+                    "644",
+                    &src_s,
+                    MODPROBE_CONF_PATH,
+                ],
+            )?;
+            log.push(format!(
+                "Restored previous {MODPROBE_CONF_PATH} from {src_s}"
+            ));
+            modprobe_changed = true;
+        } else if sys.path_exists(Path::new(MODPROBE_CONF_PATH)) {
+            must_priv(sys, "rm", &["-f", MODPROBE_CONF_PATH])?;
+            log.push(format!("Removed {MODPROBE_CONF_PATH}"));
+            modprobe_changed = true;
+        }
+    } else if sys.path_exists(Path::new(MODPROBE_CONF_PATH)) {
+        must_priv(sys, "rm", &["-f", MODPROBE_CONF_PATH])?;
+        log.push(format!("Removed {MODPROBE_CONF_PATH}"));
+        modprobe_changed = true;
+    }
+
+    if modprobe_changed
+        && sys
+            .run_command("which", &["update-initramfs"])
+            .is_ok_and(|o| o.success && !o.stdout.trim().is_empty())
+    {
+        must_priv(sys, "update-initramfs", &["-u"])?;
+        log.push("Updated initramfs (`update-initramfs -u`).".to_string());
     }
 
     must_priv(sys, "systemctl", &["restart", "fprintd"])?;
@@ -1059,7 +1302,13 @@ mod tests {
             );
             let mut dirs = BTreeMap::new();
             dirs.insert(PathBuf::from(TOD_PLUGIN_DIR), vec![]);
+            dirs.insert(PathBuf::from(MODPROBE_CONF_DIR), vec![]);
             dirs.insert(PathBuf::from(BACKUP_BASE_DIR), vec![]);
+            files.insert(
+                PathBuf::from(SPIDEV_BUFSIZ_PARAM_PATH),
+                "32768\n".to_string(),
+            );
+            files.insert(PathBuf::from(SPIDEV_REFCNT_PATH), "0\n".to_string());
             Self {
                 arch: "x86_64".to_string(),
                 files: RefCell::new(files),
@@ -1180,6 +1429,20 @@ mod tests {
                     .borrow_mut()
                     .insert(PathBuf::from(TOD_PLUGIN_DEST), "INSTALLED".to_string());
                 *self.tod_installed_after_restart.borrow_mut() = true;
+            } else if prog == "install" && args.last().copied() == Some(MODPROBE_CONF_PATH) {
+                if let Some(src) = args.iter().rev().nth(1) {
+                    let prev = self.files.borrow().get(Path::new(src)).cloned();
+                    if let Some(prev) = prev {
+                        self.files
+                            .borrow_mut()
+                            .insert(PathBuf::from(MODPROBE_CONF_PATH), prev);
+                    }
+                }
+            } else if prog == "modprobe" && args.contains(&"bufsiz=32768") {
+                self.files.borrow_mut().insert(
+                    PathBuf::from(SPIDEV_BUFSIZ_PARAM_PATH),
+                    "32768\n".to_string(),
+                );
             } else if prog == "rm" && args.last().copied() == Some(TOD_PLUGIN_DEST) {
                 self.files.borrow_mut().remove(Path::new(TOD_PLUGIN_DEST));
                 *self.tod_installed_after_restart.borrow_mut() = false;
@@ -1204,11 +1467,13 @@ mod tests {
                 .insert(dest.to_path_buf(), contents.to_string());
             if let Some(parent) = dest.parent() {
                 self.dirs.borrow_mut().insert(parent.to_path_buf(), vec![]);
-                self.dirs
-                    .borrow_mut()
-                    .entry(PathBuf::from(BACKUP_BASE_DIR))
-                    .or_default()
-                    .push(parent.to_path_buf());
+                if parent.parent() == Some(Path::new(BACKUP_BASE_DIR)) {
+                    self.dirs
+                        .borrow_mut()
+                        .entry(PathBuf::from(BACKUP_BASE_DIR))
+                        .or_default()
+                        .push(parent.to_path_buf());
+                }
             }
             Ok(())
         }
@@ -1222,6 +1487,7 @@ mod tests {
             installed_dest: TOD_PLUGIN_DEST.to_string(),
             had_previous_dest: true,
             had_fprintd_conf: false,
+            had_previous_modprobe_conf: true,
             conflict_filenames: vec!["libfprint-2-tod-elan-old.so".to_string()],
         };
         let parsed = BackupManifest::parse(&m.serialize()).unwrap();
@@ -1272,19 +1538,75 @@ mod tests {
         let ulog = execute_uninstall_or_rollback(&sys, &uplan, false).unwrap();
         assert!(ulog.iter().any(|l| l.contains("Removed")));
         assert!(!sys.path_exists(Path::new(TOD_PLUGIN_DEST)));
+        assert!(!sys.path_exists(Path::new(MODPROBE_CONF_PATH)));
     }
 
     #[test]
-    fn doctor_blocks_install_when_spidev_bufsiz_too_small() {
+    fn doctor_blocks_missing_spi_device_and_persists_bufsiz_4096_with_safe_reload() {
         let mut sys = MockSystem::healthy_ubuntu();
+        sys.spi.acpi_matched = false;
+        let blocked = run_doctor(&sys, Some(Path::new("/repo")));
+        assert!(!blocked.compatible);
+        assert!(build_install_plan(&blocked, PlanKind::Install, 1, false).is_err());
+
+        // Hardware present, but post-reboot bufsiz=4096 and spidev refcnt=0 -> install fixes & persists.
+        sys.spi.acpi_matched = true;
         sys.spi.spidev_bufsiz = Some(4096);
+        sys.files.borrow_mut().insert(
+            PathBuf::from(SPIDEV_BUFSIZ_PARAM_PATH),
+            "4096\n".to_string(),
+        );
+
         let report = run_doctor(&sys, Some(Path::new("/repo")));
-        assert!(!report.compatible);
-        assert!(build_install_plan(&report, PlanKind::Install, 1, false).is_err());
+        assert!(report.compatible);
+        assert!(!report.modprobe_conf_ok);
+        let plan = build_install_plan(&report, PlanKind::Install, sys.epoch_secs(), false).unwrap();
+        assert!(plan.steps.iter().any(|s| s.contains("update-initramfs -u")));
+        assert!(plan.steps.iter().any(|s| s.contains("reload `spidev`")));
+
+        let log = execute_install_or_repair(&sys, &report, &plan, None, false, false).unwrap();
+        assert!(log
+            .iter()
+            .any(|l| l.contains("Wrote persistent SPI buffer config")));
+        assert!(log.iter().any(|l| l.contains("Reloaded `spidev` safely")));
+        assert_eq!(
+            sys.read_to_string(Path::new(SPIDEV_BUFSIZ_PARAM_PATH))
+                .unwrap()
+                .trim(),
+            "32768"
+        );
+        assert!(modprobe_conf_has_valid_bufsiz(
+            &sys.read_to_string(Path::new(MODPROBE_CONF_PATH)).unwrap()
+        ));
+
+        // When spidev is busy (refcnt > 0), never run `modprobe -r spidev`.
+        let sys_busy = MockSystem::healthy_ubuntu();
+        sys_busy.files.borrow_mut().insert(
+            PathBuf::from(SPIDEV_BUFSIZ_PARAM_PATH),
+            "4096\n".to_string(),
+        );
+        sys_busy
+            .files
+            .borrow_mut()
+            .insert(PathBuf::from(SPIDEV_REFCNT_PATH), "1\n".to_string());
+        let rep_busy = run_doctor(&sys_busy, Some(Path::new("/repo")));
+        let plan_busy =
+            build_install_plan(&rep_busy, PlanKind::Install, sys_busy.epoch_secs(), false).unwrap();
+        let log_busy =
+            execute_install_or_repair(&sys_busy, &rep_busy, &plan_busy, None, false, false)
+                .unwrap();
+        assert!(log_busy
+            .iter()
+            .any(|l| l.contains("skipped runtime unload")));
+        assert!(!sys_busy
+            .priv_calls
+            .borrow()
+            .iter()
+            .any(|c| c.first().map(String::as_str) == Some("modprobe")));
     }
 
     #[test]
-    fn rollback_restores_previous_plugin_and_displaced_conflicts() {
+    fn rollback_restores_previous_plugin_modprobe_and_displaced_conflicts() {
         let sys = MockSystem::healthy_ubuntu();
         let conflict = PathBuf::from(TOD_PLUGIN_DIR).join("libfprint-2-tod-elan-old.so");
         sys.files
@@ -1293,6 +1615,10 @@ mod tests {
         sys.files
             .borrow_mut()
             .insert(PathBuf::from(TOD_PLUGIN_DEST), "PREV_SO".to_string());
+        sys.files.borrow_mut().insert(
+            PathBuf::from(MODPROBE_CONF_PATH),
+            "options spidev bufsiz=8192\n".to_string(),
+        );
         sys.dirs
             .borrow_mut()
             .get_mut(Path::new(TOD_PLUGIN_DIR))
@@ -1308,6 +1634,10 @@ mod tests {
             .borrow_mut()
             .insert(backup_dir.join("previous_plugin.so"), "PREV_SO".to_string());
         sys.files.borrow_mut().insert(
+            backup_dir.join("elan7001.conf.bak"),
+            "options spidev bufsiz=8192\n".to_string(),
+        );
+        sys.files.borrow_mut().insert(
             backup_dir.join("conflicts/libfprint-2-tod-elan-old.so"),
             "CONFLICT".to_string(),
         );
@@ -1318,6 +1648,13 @@ mod tests {
         let rplan = build_install_plan(&after_install, PlanKind::Rollback, 0, false).unwrap();
         let rlog = execute_uninstall_or_rollback(&sys, &rplan, false).unwrap();
         assert!(rlog.iter().any(|l| l.contains("Restored previous plugin")));
+        assert!(rlog
+            .iter()
+            .any(|l| l.contains("Restored previous /etc/modprobe.d/elan7001.conf")));
         assert!(rlog.iter().any(|l| l.contains("Restored backed-up plugin")));
+        assert_eq!(
+            sys.read_to_string(Path::new(MODPROBE_CONF_PATH)).unwrap(),
+            "options spidev bufsiz=8192\n"
+        );
     }
 }

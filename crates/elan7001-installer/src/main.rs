@@ -20,7 +20,7 @@ use std::process::ExitCode;
 use installer::{
     build_install_plan, execute_install_or_repair, execute_uninstall_or_rollback, run_doctor,
     ActionPlan, CheckSeverity, DoctorReport, PlanKind, BACKUP_BASE_DIR,
-    EXPECTED_FPRINTD_DEVICE_NAME, TOD_PLUGIN_DEST,
+    EXPECTED_FPRINTD_DEVICE_NAME, MODPROBE_CONF_PATH, TOD_PLUGIN_DEST,
 };
 use system::{RealSystem, SystemOps};
 
@@ -192,6 +192,10 @@ fn print_status(report: &DoctorReport) {
         report.fprintd.enroll_stages
     );
     println!("  SPI Preflight   : {}", report.spi.detail);
+    println!(
+        "  Modprobe Config : {MODPROBE_CONF_PATH} (valid={})",
+        report.modprobe_conf_ok
+    );
     println!(
         "  Conflicting .so : {}",
         report.conflicting_elan_plugins.len()
