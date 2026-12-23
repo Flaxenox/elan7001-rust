@@ -214,6 +214,66 @@ impl SysfsRoot {
             report_descriptor,
         })
     }
+
+    /// Discovers the `spidev` node name (e.g. `"spidev1.0"`) currently bound to
+    /// `expected_spi_device` (e.g. `"spi-ELAN7001:00"`) by inspecting
+    /// `<sys>/class/spidev/*/device`.
+    pub fn discover_spidev_for_spi_device(&self, expected_spi_device: &str) -> Option<String> {
+        let class_root = self.root.join("class/spidev");
+        let entries = fs::read_dir(class_root).ok()?;
+        let mut candidates: Vec<String> = entries
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        candidates.sort();
+        for name in candidates {
+            let dev_link = self.root.join("class/spidev").join(&name).join("device");
+            if let Ok(target) = resolve_symlink_target(&dev_link) {
+                if basename_string(&target).ok().as_deref() == Some(expected_spi_device) {
+                    return Some(name);
+                }
+            }
+        }
+        None
+    }
+
+    /// Discovers `(hidraw_name, resolved_hid_device_name)` (e.g.
+    /// `("hidraw5", "0018:04F3:3128.0006")`) matching `expected_vid:expected_pid`
+    /// by inspecting `<sys>/class/hidraw/*/device/uevent`.
+    pub fn discover_hidraw_for_vid_pid(
+        &self,
+        expected_vid: u16,
+        expected_pid: u16,
+    ) -> Option<(String, String)> {
+        let class_root = self.root.join("class/hidraw");
+        let entries = fs::read_dir(class_root).ok()?;
+        let mut candidates: Vec<String> = entries
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        candidates.sort();
+        for name in candidates {
+            let dev_link = self.root.join("class/hidraw").join(&name).join("device");
+            let Ok(target) = resolve_symlink_target(&dev_link) else {
+                continue;
+            };
+            let Ok(resolved_name) = basename_string(&target) else {
+                continue;
+            };
+            let Ok(Some(uevent_raw)) = read_optional_trimmed(&target.join("uevent")) else {
+                continue;
+            };
+            let uevent = parse_uevent(&uevent_raw);
+            if let Some(hid_id) = uevent.get("HID_ID") {
+                if let Some((_bus, vid, pid)) = parse_hid_id(hid_id) {
+                    if vid == expected_vid && pid == expected_pid {
+                        return Some((name, resolved_name));
+                    }
+                }
+            }
+        }
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -580,5 +640,40 @@ mod tests {
         assert_eq!(parse_hid_id("0018:04F3:3128:extra"), None);
         assert_eq!(parse_hid_id("0018:00010000:00003128"), None);
         assert_eq!(parse_hid_id("not_hex:04F3:3128"), None);
+    }
+
+    #[test]
+    fn discovers_dynamic_spidev_bus_number_and_hidraw_node() {
+        let tmp = TempDir::new("discover");
+        let sys = &tmp.path;
+
+        let spi_real = sys.join("devices/pci0000:00/0000:00:1e.2/pxa2xx-spi.3/spi_master/spi1/spi-ELAN7001:00");
+        fs::create_dir_all(&spi_real).unwrap();
+        fs::create_dir_all(sys.join("class/spidev/spidev1.0")).unwrap();
+        symlink(&spi_real, sys.join("class/spidev/spidev1.0/device")).unwrap();
+
+        let hid_real = sys.join("devices/i2c/0018:04F3:3128.0009");
+        fs::create_dir_all(&hid_real).unwrap();
+        fs::write(
+            hid_real.join("uevent"),
+            "HID_ID=0018:000004F3:00003128\nHID_NAME=ASUE1301:00 04F3:3128\n",
+        )
+        .unwrap();
+        fs::create_dir_all(sys.join("class/hidraw/hidraw7")).unwrap();
+        symlink(&hid_real, sys.join("class/hidraw/hidraw7/device")).unwrap();
+
+        let root = SysfsRoot::new(sys);
+        assert_eq!(
+            root.discover_spidev_for_spi_device("spi-ELAN7001:00"),
+            Some("spidev1.0".to_string())
+        );
+        assert_eq!(
+            root.discover_spidev_for_spi_device("spi-MISSING:00"),
+            None
+        );
+        assert_eq!(
+            root.discover_hidraw_for_vid_pid(0x04F3, 0x3128),
+            Some(("hidraw7".to_string(), "0018:04F3:3128.0009".to_string()))
+        );
     }
 }

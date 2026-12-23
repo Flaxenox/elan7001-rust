@@ -34,22 +34,25 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match parse_extended_args(&args) {
         Ok(ExtendedCommand::Diagnose) => {
+            let sysfs = SysfsRoot::default();
             let report = run_stage1a_diagnose(
-                &SysfsRoot::default(),
-                &Stage1aTargets::default(),
+                &sysfs,
+                &Stage1aTargets::discover(&sysfs),
                 &LinuxSpidevProbe,
                 &LinuxHidrawProbe,
             );
             print!("{}", format_stage1a_report(&report));
             ExitCode::SUCCESS
         }
-        Ok(ExtendedCommand::Probe(cmd)) => match run_stage1b_info_probe(
-            &SysfsRoot::default(),
-            &Stage1aTargets::default(),
-            &LinuxSpiInfoProbe,
-            cmd.tx_bytes(),
-            Duration::from_millis(50),
-        ) {
+        Ok(ExtendedCommand::Probe(cmd)) => {
+            let sysfs = SysfsRoot::default();
+            match run_stage1b_info_probe(
+                &sysfs,
+                &Stage1aTargets::discover(&sysfs),
+                &LinuxSpiInfoProbe,
+                cmd.tx_bytes(),
+                Duration::from_millis(50),
+            ) {
             Ok(report) => {
                 print!("{}", format_stage1b_info_report(cmd, &report));
                 if report.delta_verification.exact_match {
@@ -62,7 +65,8 @@ fn main() -> ExitCode {
                 eprintln!("error: Stage 1B probe '{}' failed: {err}", cmd.label());
                 ExitCode::from(1)
             }
-        },
+        }
+        }
         Ok(ExtendedCommand::ProbeReg {
             reg,
             allow_unverified,
@@ -191,15 +195,16 @@ fn format_stage1a_report(report: &Stage1aReport) -> String {
     );
 
     // 1. SPI Inspection
+    let spidev_label = report
+        .spi_sysfs
+        .as_ref()
+        .map(|m| format!("/dev/{}", m.spidev_name))
+        .unwrap_or_else(|_| EXPECTED_SPIDEV_DEV_NODE.to_string());
+    let _ = writeln!(out, "--- 1. SPI Device Inspection ({spidev_label}) ---");
     let _ = writeln!(
         out,
-        "--- 1. SPI Device Inspection ({EXPECTED_SPIDEV_DEV_NODE}) ---"
-    );
-    let _ = writeln!(
-        out,
-        "  [{}] Device node '{}' exists: {}",
+        "  [{}] Device node '{spidev_label}' exists: {}",
         VerificationLevel::HardwareConfirmed,
-        EXPECTED_SPIDEV_DEV_NODE,
         report.spidev_node_exists
     );
 
@@ -332,15 +337,19 @@ fn format_stage1a_report(report: &Stage1aReport) -> String {
     }
 
     // 2. HID Inspection
+    let hidraw_label = report
+        .hid_sysfs
+        .as_ref()
+        .map(|m| format!("/dev/{}", m.hidraw_name))
+        .unwrap_or_else(|_| EXPECTED_HIDRAW_DEV_NODE.to_string());
     let _ = writeln!(
         out,
-        "\n--- 2. Companion HID Inspection ({EXPECTED_HIDRAW_DEV_NODE}) ---"
+        "\n--- 2. Companion HID Inspection ({hidraw_label}) ---"
     );
     let _ = writeln!(
         out,
-        "  [{}] Device node '{}' exists: {}",
+        "  [{}] Device node '{hidraw_label}' exists: {}",
         VerificationLevel::HardwareConfirmed,
-        EXPECTED_HIDRAW_DEV_NODE,
         report.hidraw_node_exists
     );
 

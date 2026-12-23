@@ -1,8 +1,9 @@
 //! Operating-system abstraction for `elan7001-installer`.
 //!
-//! Keeps filesystem inspection, `sysfs` preflight, package queries, and
+//! Keeps filesystem inspection, `sysfs` preflight, library checks, and
 //! privileged execution behind a mockable trait so all installer planning,
-//! conflict detection, backup, and rollback logic can be tested offline.
+//! backup, and rollback logic can be tested offline without `libfprint` or
+//! `fprintd`.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -23,6 +24,8 @@ pub struct CmdOutput {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpiPreflight {
+    pub spi_device_present: bool,
+    pub spidev_node: Option<PathBuf>,
     pub spidev_node_exists: bool,
     pub bound_driver: Option<String>,
     pub spidev_bufsiz: Option<usize>,
@@ -33,7 +36,6 @@ pub struct SpiPreflight {
 pub trait SystemOps {
     fn arch(&self) -> &str;
     fn is_root(&self) -> bool;
-    fn current_user(&self) -> Option<String>;
     fn current_dir(&self) -> Option<PathBuf>;
     fn epoch_secs(&self) -> u64;
     fn path_exists(&self, path: &Path) -> bool;
@@ -113,13 +115,6 @@ impl SystemOps for RealSystem {
             .is_some_and(|s| s.trim() == "0")
     }
 
-    fn current_user(&self) -> Option<String> {
-        std::env::var("SUDO_USER")
-            .ok()
-            .filter(|s| !s.is_empty() && s != "root")
-            .or_else(|| std::env::var("USER").ok().filter(|s| !s.is_empty()))
-    }
-
     fn current_dir(&self) -> Option<PathBuf> {
         std::env::current_dir().ok()
     }
@@ -156,47 +151,105 @@ impl SystemOps for RealSystem {
     }
 
     fn read_spi_preflight(&self) -> SpiPreflight {
-        let targets = Stage1aTargets::default();
-        let node_exists = targets.spidev_path.exists();
         let sysfs = SysfsRoot::default();
-        match sysfs.read_spi_metadata(
-            &targets.spidev_sysfs_name,
-            &targets.expected_spi_device,
-            &targets.expected_acpi_hid,
-        ) {
-            Ok(meta) => {
-                let bufsiz = meta.spidev_bufsiz;
-                let ok_buf = bufsiz.is_some_and(|b| b >= EFSA80SC_RAW_FRAME_BYTES);
-                let acpi_hid = meta.acpi.as_ref().and_then(|a| a.hid.as_deref());
-                let acpi_ok = acpi_hid == Some(targets.expected_acpi_hid.as_str())
-                    || meta
-                        .modalias
-                        .as_deref()
-                        .is_some_and(|m| m.contains(&targets.expected_acpi_hid));
-                let detail = format!(
-                    "device={} driver={:?} bufsiz={:?} acpi={:?} (>= {} bytes: {})",
-                    meta.resolved_spi_name,
-                    meta.driver,
-                    bufsiz,
-                    acpi_hid.or(meta.modalias.as_deref()),
-                    EFSA80SC_RAW_FRAME_BYTES,
-                    ok_buf
-                );
-                SpiPreflight {
-                    spidev_node_exists: node_exists,
-                    bound_driver: meta.driver,
-                    spidev_bufsiz: bufsiz,
-                    acpi_matched: acpi_ok,
-                    detail,
+        let targets = Stage1aTargets::discover(&sysfs);
+        let spi_bus_dir = sysfs
+            .root()
+            .join("bus/spi/devices")
+            .join(&targets.expected_spi_device);
+        let spi_device_present = spi_bus_dir.exists();
+        let acpi_dir = sysfs
+            .root()
+            .join("bus/acpi/devices")
+            .join(format!("{}:00", targets.expected_acpi_hid));
+        let acpi_hid = fs::read_to_string(acpi_dir.join("hid"))
+            .ok()
+            .map(|s| s.trim().to_string());
+        let modalias = fs::read_to_string(spi_bus_dir.join("modalias"))
+            .ok()
+            .map(|s| s.trim().to_string());
+        let acpi_matched = acpi_hid.as_deref() == Some(targets.expected_acpi_hid.as_str())
+            || modalias
+                .as_deref()
+                .is_some_and(|m| m.contains(&targets.expected_acpi_hid));
+
+        let discovered_spidev = sysfs.discover_spidev_for_spi_device(&targets.expected_spi_device);
+        if let Some(spidev_name) = discovered_spidev {
+            let node_path = PathBuf::from("/dev").join(&spidev_name);
+            let node_exists = node_path.exists();
+            match sysfs.read_spi_metadata(
+                &spidev_name,
+                &targets.expected_spi_device,
+                &targets.expected_acpi_hid,
+            ) {
+                Ok(meta) => {
+                    let bufsiz = meta.spidev_bufsiz;
+                    let ok_buf = bufsiz.is_some_and(|b| b >= EFSA80SC_RAW_FRAME_BYTES);
+                    let detail = format!(
+                        "device={} node={} driver={:?} bufsiz={:?} acpi={:?} (>= {} bytes: {})",
+                        meta.resolved_spi_name,
+                        node_path.display(),
+                        meta.driver,
+                        bufsiz,
+                        acpi_hid.as_deref().or(meta.modalias.as_deref()),
+                        EFSA80SC_RAW_FRAME_BYTES,
+                        ok_buf
+                    );
+                    SpiPreflight {
+                        spi_device_present: true,
+                        spidev_node: Some(node_path),
+                        spidev_node_exists: node_exists,
+                        bound_driver: meta.driver,
+                        spidev_bufsiz: bufsiz,
+                        acpi_matched: acpi_matched
+                            || meta
+                                .acpi
+                                .as_ref()
+                                .and_then(|a| a.hid.as_deref())
+                                == Some(targets.expected_acpi_hid.as_str()),
+                        detail,
+                    }
                 }
+                Err(err) => SpiPreflight {
+                    spi_device_present,
+                    spidev_node: Some(node_path),
+                    spidev_node_exists: node_exists,
+                    bound_driver: None,
+                    spidev_bufsiz: None,
+                    acpi_matched,
+                    detail: format!("sysfs inspection failed: {err}"),
+                },
             }
-            Err(err) => SpiPreflight {
-                spidev_node_exists: node_exists,
-                bound_driver: None,
-                spidev_bufsiz: None,
-                acpi_matched: false,
-                detail: format!("sysfs inspection failed: {err}"),
-            },
+        } else {
+            let bound_driver = fs::read_link(spi_bus_dir.join("driver"))
+                .ok()
+                .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(ToString::to_string));
+            let bufsiz = fs::read_to_string(sysfs.root().join("module/spidev/parameters/bufsiz"))
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok());
+            let detail = if spi_device_present {
+                format!(
+                    "device={} node=<unbound> driver={:?} bufsiz={:?} acpi={:?} (installer will add udev bind rule + load spidev)",
+                    targets.expected_spi_device,
+                    bound_driver,
+                    bufsiz,
+                    acpi_hid.as_deref().or(modalias.as_deref())
+                )
+            } else {
+                format!(
+                    "SPI device '{}' not found in /sys/bus/spi/devices/",
+                    targets.expected_spi_device
+                )
+            };
+            SpiPreflight {
+                spi_device_present,
+                spidev_node: None,
+                spidev_node_exists: false,
+                bound_driver,
+                spidev_bufsiz: bufsiz,
+                acpi_matched,
+                detail,
+            }
         }
     }
 

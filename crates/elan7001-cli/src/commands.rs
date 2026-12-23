@@ -529,9 +529,10 @@ pub fn validate_reg_probe_safety(reg: u8, allow_unverified: bool) -> Result<(), 
 }
 
 pub fn run_readonly_reg_command(regs: &[u8]) -> ExitCode {
+    let sysfs = SysfsRoot::default();
     match run_stage1b_register_reads(
-        &SysfsRoot::default(),
-        &Stage1aTargets::default(),
+        &sysfs,
+        &Stage1aTargets::discover(&sysfs),
         &LinuxSpiRegisterProbe,
         regs,
         Duration::from_millis(50),
@@ -601,7 +602,7 @@ fn print_hw_spi_stats_delta(stats_before: Option<&SpiStatisticsSnapshot>) {
         return;
     };
     let sysfs = SysfsRoot::default();
-    let targets = Stage1aTargets::default();
+    let targets = Stage1aTargets::discover(&sysfs);
     if let Ok(after) = sysfs.read_spi_statistics(&targets.expected_spi_device) {
         let delta = before.diff(&after);
         println!(
@@ -629,7 +630,7 @@ fn open_calibrated_session(
     String,
 > {
     let sysfs = SysfsRoot::default();
-    let targets = Stage1aTargets::default();
+    let targets = Stage1aTargets::discover(&sysfs);
     let spi_sysfs = sysfs
         .read_spi_metadata(
             &targets.spidev_sysfs_name,

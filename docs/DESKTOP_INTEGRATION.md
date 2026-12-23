@@ -76,8 +76,8 @@ Read-only inspection of this host confirmed:
 3. Backup PAM configs before any edit:
    `sudo mkdir -p /root/pam-backup-elan7001 && sudo cp -a /etc/pam.d/sudo /etc/pam.d/gdm-password /etc/pam.d/common-auth /root/pam-backup-elan7001/`
 4. Test on `sudo` first (keep an open root shell!) by placing **before** `@include common-auth` in `/etc/pam.d/sudo`:
-   `auth sufficient pam_elan7001.so timeout=8 tries=2`
+   `auth sufficient pam_elan7001.so timeout=15 tries=3`
    (Password prompt still runs whenever fingerprint fails, times out, hits an unavailable device, or user is not enrolled.)
-5. After `sudo` works reliably, add the same `auth sufficient pam_elan7001.so timeout=8 tries=2` line before `@include common-auth` in `/etc/pam.d/gdm-password` (for GNOME GDM login & lock screen).
+5. After `sudo` works reliably, add the same `auth sufficient pam_elan7001.so timeout=15 tries=3` line before `@include common-auth` in `/etc/pam.d/gdm-password` (for GNOME GDM login & lock screen).
 6. **Instant Rollback:**
    `sudo cp -a /root/pam-backup-elan7001/{sudo,gdm-password,common-auth} /etc/pam.d/ && sudo rm -f /lib/x86_64-linux-gnu/security/pam_elan7001.so`

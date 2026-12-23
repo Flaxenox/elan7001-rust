@@ -37,6 +37,28 @@ impl Default for Stage1aTargets {
     }
 }
 
+impl Stage1aTargets {
+    /// Discovers live `spidevX.Y` (e.g. `spidev1.0` on Arch when `spi0` is `spi-nor`)
+    /// and companion `hidrawN` device nodes from `sysfs`, falling back to `default()`
+    /// if a node is not currently bound.
+    pub fn discover(sysfs: &SysfsRoot) -> Self {
+        let mut targets = Self::default();
+        if let Some(spidev_name) = sysfs.discover_spidev_for_spi_device(&targets.expected_spi_device)
+        {
+            targets.spidev_path = PathBuf::from("/dev").join(&spidev_name);
+            targets.spidev_sysfs_name = spidev_name;
+        }
+        if let Some((hidraw_name, hid_device_name)) =
+            sysfs.discover_hidraw_for_vid_pid(0x04F3, 0x3128)
+        {
+            targets.hidraw_path = PathBuf::from("/dev").join(&hidraw_name);
+            targets.hidraw_sysfs_name = hidraw_name;
+            targets.expected_hid_device = hid_device_name;
+        }
+        targets
+    }
+}
+
 /// Complete structured output of a Stage 1A zero-traffic hardware diagnostic.
 #[derive(Debug, Clone)]
 pub struct Stage1aReport {

@@ -1,6 +1,18 @@
+use std::path::Path;
+
 fn main() {
-    // Ubuntu ships runtime `libpam.so.0` without requiring `libpam0g-dev` (`libpam.so`).
-    println!("cargo:rustc-link-arg=-L/lib/x86_64-linux-gnu");
-    println!("cargo:rustc-link-arg=-L/usr/lib/x86_64-linux-gnu");
+    // Link directly against runtime `libpam.so.0` without requiring `-dev` headers.
+    // Support both standard FHS layouts (Arch, Fedora, openSUSE) and Debian/Ubuntu multiarch.
+    for dir in [
+        "/usr/lib",
+        "/lib",
+        "/usr/lib64",
+        "/lib/x86_64-linux-gnu",
+        "/usr/lib/x86_64-linux-gnu",
+    ] {
+        if Path::new(dir).is_dir() {
+            println!("cargo:rustc-link-arg=-L{dir}");
+        }
+    }
     println!("cargo:rustc-link-arg=-l:libpam.so.0");
 }

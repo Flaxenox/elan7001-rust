@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "TUI and CLI installer for the native ELAN7001 libfprint-2 TOD driver"
+description = "Standalone TUI and CLI installer for the ELAN7001 Rust driver (no libfprint required)"
 
 [dependencies]
 crossterm = "0.28"

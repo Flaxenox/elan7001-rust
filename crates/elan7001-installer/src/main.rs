@@ -1,11 +1,11 @@
-//! CLI and TUI entry point for `elan7001-installer`.
+//! CLI and TUI entry point for `elan7001-installer` (standalone, no libfprint).
 //!
 //! Commands:
 //! - `tui` (default when invoked without subcommand)
 //! - `status`
 //! - `doctor`
-//! - `install [--yes] [--dry-run] [--rebuild] [--so <path>]`
-//! - `repair [--yes] [--dry-run] [--rebuild] [--so <path>]`
+//! - `install [--yes] [--dry-run] [--rebuild]`
+//! - `repair [--yes] [--dry-run]`
 //! - `uninstall [--yes] [--dry-run]`
 //! - `rollback [--backup <dir>] [--yes] [--dry-run]`
 
@@ -19,8 +19,8 @@ use std::process::ExitCode;
 
 use installer::{
     build_install_plan, execute_install_or_repair, execute_uninstall_or_rollback, run_doctor,
-    ActionPlan, CheckSeverity, DoctorReport, PlanKind, BACKUP_BASE_DIR,
-    EXPECTED_FPRINTD_DEVICE_NAME, MODPROBE_CONF_PATH, TOD_PLUGIN_DEST,
+    ActionPlan, CheckSeverity, DoctorReport, PlanKind, BACKUP_BASE_DIR, CLI_INSTALL_DEST,
+    MODPROBE_CONF_PATH, MODULES_LOAD_PATH, UDEV_RULE_PATH,
 };
 use system::{RealSystem, SystemOps};
 
@@ -37,15 +37,12 @@ enum Command {
     },
     Install {
         repo_root: Option<PathBuf>,
-        so_path: Option<PathBuf>,
         rebuild: bool,
         yes: bool,
         dry_run: bool,
     },
     Repair {
         repo_root: Option<PathBuf>,
-        so_path: Option<PathBuf>,
-        rebuild: bool,
         yes: bool,
         dry_run: bool,
     },
@@ -65,7 +62,6 @@ enum Command {
 
 fn parse_args(args: &[String]) -> Result<Command, String> {
     let mut repo_root = None;
-    let mut so_path = None;
     let mut backup_dir = None;
     let mut rebuild = false;
     let mut yes = false;
@@ -94,11 +90,6 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                 let v = rest.get(i).ok_or("--repo requires a path")?;
                 repo_root = Some(PathBuf::from(v));
             }
-            "--so" => {
-                i += 1;
-                let v = rest.get(i).ok_or("--so requires a path")?;
-                so_path = Some(PathBuf::from(v));
-            }
             "--backup" => {
                 i += 1;
                 let v = rest.get(i).ok_or("--backup requires a path")?;
@@ -115,15 +106,12 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         "doctor" => Command::Doctor { repo_root },
         "install" => Command::Install {
             repo_root,
-            so_path,
             rebuild,
             yes,
             dry_run,
         },
         "repair" => Command::Repair {
             repo_root,
-            so_path,
-            rebuild: true,
             yes,
             dry_run,
         },
@@ -144,32 +132,31 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
 
 fn print_usage() {
     println!(
-        "elan7001-installer — Native libfprint-2 TOD Driver Installer\n\
+        "elan7001-installer — Standalone ELAN7001 Rust Driver Installer (no libfprint required)\n\
          \n\
          USAGE:\n\
            elan7001-installer [SUBCOMMAND] [OPTIONS]\n\
          \n\
          SUBCOMMANDS:\n\
            tui         Launch interactive terminal UI (default)\n\
-           status      Show installed driver, fprintd discovery, and backups (read-only)\n\
-           doctor      Run full compatibility, dependency, SPI, and conflict checks (read-only)\n\
-           install     Build release TOD .so if needed, back up conflicts, install, restart fprintd\n\
-           repair      Rebuild release TOD .so, re-install, and restart fprintd\n\
-           uninstall   Remove TOD driver and restore previous state / built-in elanspi\n\
+           status      Show installed binaries, SPI binding, and backups (read-only)\n\
+           doctor      Run full compatibility, libpam, SPI, and persistence checks (read-only)\n\
+           install     Build elan7001-cli + pam_elan7001.so, persist spidev/udev, install\n\
+           repair      Rebuild and reinstall standalone CLI + PAM module cleanly\n\
+           uninstall   Remove CLI, PAM module, and managed spidev/udev configs\n\
            rollback    Restore files from the latest (or --backup <dir>) backup manifest\n\
          \n\
          OPTIONS:\n\
-           --repo <dir>     Workspace root containing crates/elan7001-tod\n\
-           --so <path>      Prebuilt libfprint_2_tod_elan7001.so artifact\n\
+           --repo <dir>     Workspace root containing crates/elan7001-cli\n\
            --backup <dir>   Specific backup directory in {BACKUP_BASE_DIR} (for rollback)\n\
-           --rebuild        Force `cargo build --release -p elan7001-tod`\n\
+           --rebuild        Force `cargo build --release -p elan7001-cli -p elan7001-pam`\n\
            --dry-run        Print exact plan without making privileged changes\n\
            --yes, -y        Confirm the displayed privileged action plan non-interactively\n"
     );
 }
 
 fn print_status(report: &DoctorReport) {
-    println!("ELAN7001 TOD Driver Status");
+    println!("ELAN7001 Standalone Driver Status (no libfprint/fprintd required)");
     println!(
         "  OS / Arch       : {} ({})",
         if report.os_pretty.is_empty() {
@@ -181,15 +168,13 @@ fn print_status(report: &DoctorReport) {
     );
     println!("  Compatible      : {}", report.compatible);
     println!(
-        "  Plugin Target   : {TOD_PLUGIN_DEST} (installed={})",
-        report.driver_installed
+        "  CLI Target      : {CLI_INSTALL_DEST} (installed={})",
+        report.cli_installed
     );
     println!(
-        "  fprintd Active  : {} (device={:?}, scan_type={:?}, stages={:?})",
-        report.fprintd.service_active,
-        report.fprintd.device_name,
-        report.fprintd.scan_type,
-        report.fprintd.enroll_stages
+        "  PAM Target      : {} (installed={})",
+        report.pam_dest.display(),
+        report.pam_installed
     );
     println!("  SPI Preflight   : {}", report.spi.detail);
     println!(
@@ -197,8 +182,12 @@ fn print_status(report: &DoctorReport) {
         report.modprobe_conf_ok
     );
     println!(
-        "  Conflicting .so : {}",
-        report.conflicting_elan_plugins.len()
+        "  Modules-Load    : {MODULES_LOAD_PATH} (ok={})",
+        report.modules_load_ok
+    );
+    println!(
+        "  Udev Bind Rule  : {UDEV_RULE_PATH} (ok={})",
+        report.udev_rule_ok
     );
     println!("  Saved Backups   : {}", report.available_backups.len());
     println!("  PAM Policy      : Untouched (/etc/pam.d/* never modified automatically)");
@@ -214,12 +203,6 @@ fn print_doctor(report: &DoctorReport) {
             CheckSeverity::Error => "ERR ",
         };
         println!("  [{label}] {}: {}", c.name, c.detail);
-    }
-    if !report.conflicting_elan_plugins.is_empty() {
-        println!("\nConflicting TOD files detected:");
-        for p in &report.conflicting_elan_plugins {
-            println!("  - {}", p.display());
-        }
     }
 }
 
@@ -281,54 +264,49 @@ fn main() -> ExitCode {
         }
         Command::Install {
             repo_root,
-            so_path,
-            rebuild,
-            yes,
-            dry_run,
-        }
-        | Command::Repair {
-            repo_root,
-            so_path,
             rebuild,
             yes,
             dry_run,
         } => {
-            let is_repair = matches!(args.first().map(String::as_str), Some("repair"));
-            let kind = if is_repair {
-                PlanKind::Repair
-            } else {
-                PlanKind::Install
-            };
             let report = run_doctor(&sys, repo_root.as_deref());
-            let plan = build_install_plan(&report, kind, sys.epoch_secs(), rebuild);
+            let plan = build_install_plan(&report, PlanKind::Install, sys.epoch_secs(), rebuild);
             match plan {
                 Ok(plan) => match confirm_plan(&plan, yes, dry_run) {
-                    Ok(true) => match execute_install_or_repair(
-                        &sys,
-                        &report,
-                        &plan,
-                        so_path.as_deref(),
-                        rebuild,
-                        dry_run,
-                    ) {
-                        Ok(entries) => {
+                    Ok(true) => execute_install_or_repair(&sys, &report, &plan, rebuild, dry_run)
+                        .map(|entries| {
                             for line in entries {
                                 println!("  * {line}");
                             }
                             if !dry_run {
-                                let post = run_doctor(&sys, repo_root.as_deref());
-                                if post.fprintd.device_name.as_deref()
-                                    == Some(EXPECTED_FPRINTD_DEVICE_NAME)
-                                {
-                                    println!(
-                                            "\nNext (optional): enroll with `fprintd-enroll` or GNOME Settings -> Users -> Fingerprint Login."
-                                        );
-                                }
+                                println!("\nNext: run `sudo elan7001-cli diagnose`, then enroll with `sudo elan7001-cli enroll <user> <finger> --confirm-hardware-write`.");
                             }
-                            Ok(ExitCode::SUCCESS)
-                        }
-                        Err(e) => Err(e),
-                    },
+                            ExitCode::SUCCESS
+                        }),
+                    Ok(false) => {
+                        println!("Aborted; no changes applied.");
+                        Ok(ExitCode::SUCCESS)
+                    }
+                    Err(e) => Err(e),
+                },
+                Err(e) => Err(e),
+            }
+        }
+        Command::Repair {
+            repo_root,
+            yes,
+            dry_run,
+        } => {
+            let report = run_doctor(&sys, repo_root.as_deref());
+            let plan = build_install_plan(&report, PlanKind::Repair, sys.epoch_secs(), true);
+            match plan {
+                Ok(plan) => match confirm_plan(&plan, yes, dry_run) {
+                    Ok(true) => execute_install_or_repair(&sys, &report, &plan, true, dry_run)
+                        .map(|entries| {
+                            for line in entries {
+                                println!("  * {line}");
+                            }
+                            ExitCode::SUCCESS
+                        }),
                     Ok(false) => {
                         println!("Aborted; no changes applied.");
                         Ok(ExitCode::SUCCESS)
@@ -347,12 +325,14 @@ fn main() -> ExitCode {
             let plan = build_install_plan(&report, PlanKind::Uninstall, 0, false);
             match plan {
                 Ok(plan) => match confirm_plan(&plan, yes, dry_run) {
-                    Ok(true) => execute_uninstall_or_rollback(&sys, &plan, dry_run).map(|lines| {
-                        for line in lines {
-                            println!("  * {line}");
-                        }
-                        ExitCode::SUCCESS
-                    }),
+                    Ok(true) => {
+                        execute_uninstall_or_rollback(&sys, &report, &plan, dry_run).map(|lines| {
+                            for line in lines {
+                                println!("  * {line}");
+                            }
+                            ExitCode::SUCCESS
+                        })
+                    }
                     Ok(false) => {
                         println!("Aborted; no changes applied.");
                         Ok(ExitCode::SUCCESS)
@@ -375,12 +355,14 @@ fn main() -> ExitCode {
             }
             match plan {
                 Ok(plan) => match confirm_plan(&plan, yes, dry_run) {
-                    Ok(true) => execute_uninstall_or_rollback(&sys, &plan, dry_run).map(|lines| {
-                        for line in lines {
-                            println!("  * {line}");
-                        }
-                        ExitCode::SUCCESS
-                    }),
+                    Ok(true) => {
+                        execute_uninstall_or_rollback(&sys, &report, &plan, dry_run).map(|lines| {
+                            for line in lines {
+                                println!("  * {line}");
+                            }
+                            ExitCode::SUCCESS
+                        })
+                    }
                     Ok(false) => {
                         println!("Aborted; no changes applied.");
                         Ok(ExitCode::SUCCESS)
@@ -406,7 +388,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_tui_status_doctor_install_uninstall_and_rollback_args() {
+    fn parses_standalone_installer_subcommands() {
         assert_eq!(parse_args(&[]).unwrap(), Command::Tui { repo_root: None });
         assert_eq!(
             parse_args(&["doctor".into()]).unwrap(),
@@ -420,7 +402,6 @@ mod tests {
             parse_args(&["install".into(), "--dry-run".into(), "--yes".into()]).unwrap(),
             Command::Install {
                 repo_root: None,
-                so_path: None,
                 rebuild: false,
                 yes: true,
                 dry_run: true,

@@ -93,7 +93,7 @@ impl Default for PamModuleConfig {
     fn default() -> Self {
         Self {
             store_dir: TemplateStore::default_system_dir(),
-            timeout_secs: 8,
+            timeout_secs: 15,
             max_tries: 3,
             min_inliers: MatcherConfig::default().min_inliers,
             allow_root: false,
@@ -112,7 +112,7 @@ impl PamModuleConfig {
                 }
             } else if let Some(v) = arg.strip_prefix("tries=") {
                 if let Ok(n) = v.parse::<usize>() {
-                    cfg.max_tries = n.clamp(1, 5);
+                    cfg.max_tries = n.clamp(3, 5);
                 }
             } else if let Some(v) = arg.strip_prefix("min_inliers=") {
                 if let Ok(n) = v.parse::<usize>() {
@@ -160,7 +160,7 @@ struct LiveHardwareFrameSource {
 impl LiveHardwareFrameSource {
     fn open(smooth: bool) -> Result<Self, String> {
         let sysfs = SysfsRoot::default();
-        let targets = Stage1aTargets::default();
+        let targets = Stage1aTargets::discover(&sysfs);
         let spi_sysfs = sysfs
             .read_spi_metadata(
                 &targets.spidev_sysfs_name,
@@ -521,6 +521,7 @@ mod tests {
             "timeout=2",
             "tries=2",
         ]);
+        assert_eq!(cfg.max_tries, 3, "tries must enforce a minimum of 3 attempts");
 
         // 1. Root & unenrolled user return PAM_IGNORE without calling open_source.
         let mut opened = false;
@@ -620,8 +621,12 @@ mod tests {
                         synth_whorl(42, 0.0, 0.0, 0.0, 0.92),
                         synth_whorl(66, 1.0, 1.0, 2.0, 0.92),
                         synth_whorl(66, 1.0, 1.0, 2.0, 0.92),
+                        synth_whorl(42, 0.0, 0.0, 0.0, 0.92),
+                        synth_whorl(42, 0.0, 0.0, 0.0, 0.92),
                     ],
                     presences: vec![
+                        FingerPresence::Fingerprint,
+                        FingerPresence::Fingerprint,
                         FingerPresence::Fingerprint,
                         FingerPresence::Fingerprint,
                         FingerPresence::Fingerprint,
