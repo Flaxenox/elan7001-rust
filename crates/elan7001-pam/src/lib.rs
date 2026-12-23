@@ -221,6 +221,24 @@ impl FingerFrameSource for LiveHardwareFrameSource {
     }
 }
 
+fn fp_cancel_requested(user: &str) -> bool {
+    let Ok(passwd) = std::fs::read_to_string("/etc/passwd") else {
+        return false;
+    };
+    for line in passwd.lines() {
+        let mut parts = line.split(':');
+        if parts.next() == Some(user) {
+            if let Some(uid) = parts.nth(1) {
+                if !uid.is_empty() && uid.bytes().all(|b| b.is_ascii_digit()) {
+                    return Path::new(&format!("/run/user/{uid}/qs-fp-cancel")).exists();
+                }
+            }
+            break;
+        }
+    }
+    false
+}
+
 /// Checks template presence and executes authentication via a caller-supplied frame source factory.
 pub fn authenticate_user_with_source<F, S>(
     user: &str,
@@ -235,6 +253,10 @@ where
 {
     if user.is_empty() || (user == "root" && !cfg.allow_root) {
         return PamStatus::Ignore;
+    }
+
+    if fp_cancel_requested(user) {
+        return PamStatus::AuthInfoUnavail;
     }
 
     let store = TemplateStore::new(&cfg.store_dir);
@@ -261,6 +283,9 @@ where
     let mut attempts = 0usize;
 
     while Instant::now() < deadline && attempts < cfg.max_tries {
+        if fp_cancel_requested(user) {
+            return PamStatus::AuthInfoUnavail;
+        }
         let Ok((_raw, _processed, presence, _stats)) = source.next_frame() else {
             prompt_fn(
                 PamNoticeKind::Error,
@@ -295,12 +320,41 @@ where
                     }
                 }
             }
-            prompt_fn(
-                PamNoticeKind::Error,
-                "Fingerprint didn't match. Try again or use your password.",
-            );
+            if attempts < cfg.max_tries {
+                prompt_fn(
+                    PamNoticeKind::Error,
+                    "Fingerprint didn't match. Try again or use your password.",
+                );
+            } else {
+                const FINAL_FAIL_LINES: &[&str] = &[
+                    "Alright, just use your password.",
+                    "Come on man... well, just use your password for now.",
+                    "Okay maybe the driver is having a moment — use your password.",
+                    "Three strikes! Guess it's password time.",
+                    "Sensor says nah. Password it is.",
+                ];
+                let idx = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| (d.subsec_nanos() as usize) % FINAL_FAIL_LINES.len())
+                    .unwrap_or(0);
+                prompt_fn(PamNoticeKind::Error, FINAL_FAIL_LINES[idx]);
+            }
             if attempts < cfg.max_tries && Instant::now() < deadline {
-                sleep_fn(Duration::from_millis(350));
+                // Wait for finger lift so a single held press doesn't consume all retries.
+                while Instant::now() < deadline {
+                    if fp_cancel_requested(user) {
+                        return PamStatus::AuthInfoUnavail;
+                    }
+                    sleep_fn(Duration::from_millis(80));
+                    match source.next_frame() {
+                        Ok((_lraw, _lproc, lift_presence, _lstats)) => {
+                            if lift_presence != FingerPresence::Fingerprint {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
             }
         } else {
             sleep_fn(Duration::from_millis(80));
@@ -619,16 +673,20 @@ mod tests {
                     frames: vec![
                         synth_whorl(42, 0.0, 0.0, 0.0, 0.92),
                         synth_whorl(42, 0.0, 0.0, 0.0, 0.92),
+                        synth_whorl(42, 0.0, 0.0, 0.0, 0.0),
                         synth_whorl(66, 1.0, 1.0, 2.0, 0.92),
                         synth_whorl(66, 1.0, 1.0, 2.0, 0.92),
+                        synth_whorl(66, 1.0, 1.0, 2.0, 0.0),
                         synth_whorl(42, 0.0, 0.0, 0.0, 0.92),
                         synth_whorl(42, 0.0, 0.0, 0.0, 0.92),
                     ],
                     presences: vec![
                         FingerPresence::Fingerprint,
                         FingerPresence::Fingerprint,
+                        FingerPresence::Empty,
                         FingerPresence::Fingerprint,
                         FingerPresence::Fingerprint,
+                        FingerPresence::Empty,
                         FingerPresence::Fingerprint,
                         FingerPresence::Fingerprint,
                     ],

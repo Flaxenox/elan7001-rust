@@ -1018,7 +1018,9 @@ pub fn run_verify_hw(
         "Place enrolled finger ({}) for user '{user}' on ELAN7001 sensor...",
         finger.unwrap_or("any enrolled finger")
     );
-    let deadline = Instant::now() + Duration::from_secs(10);
+    const MAX_PRESSES: usize = 3;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut presses = 0usize;
     let mut session = CaptureSession::new(&mut spi);
     loop {
         match session.capture_and_process_frame(&cfg, Some(&cal.background_frame)) {
@@ -1087,16 +1089,35 @@ pub fn run_verify_hw(
                     }
 
                     if let Some((best_finger, res)) = best_overall {
-                        println!(
-                            "Verify {user}/{best_finger}: {:?} (inliers={}, putative={}, mean_cos={:.3}, rot={:.1} deg, best_sample={})",
-                            res.outcome,
-                            res.inliers,
-                            res.putative_pairs,
-                            res.mean_inlier_cosine,
-                            res.estimated_rotation_deg,
-                            res.best_sample_index
+                        presses += 1;
+                        if presses >= MAX_PRESSES || Instant::now() >= deadline {
+                            println!(
+                                "Verify {user}/{best_finger}: {:?} (inliers={}, putative={}, mean_cos={:.3}, rot={:.1} deg, best_sample={})",
+                                res.outcome,
+                                res.inliers,
+                                res.putative_pairs,
+                                res.mean_inlier_cosine,
+                                res.estimated_rotation_deg,
+                                res.best_sample_index
+                            );
+                            return ExitCode::from(1);
+                        }
+                        eprintln!(
+                            "Fingerprint didn't match ({presses}/{MAX_PRESSES}). Lift finger and try again..."
                         );
-                        return ExitCode::from(1);
+                        // Wait for finger lift so one held press doesn't burn all 3 tries.
+                        while Instant::now() < deadline {
+                            std::thread::sleep(Duration::from_millis(80));
+                            match session.capture_and_process_frame(&cfg, Some(&cal.background_frame)) {
+                                Ok((_r, _p, lift_presence, _s)) => {
+                                    if lift_presence != FingerPresence::Fingerprint {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        continue;
                     }
                 }
                 if Instant::now() >= deadline {
